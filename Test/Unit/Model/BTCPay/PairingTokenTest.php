@@ -12,11 +12,15 @@ use Magento\Framework\App\Config\ValueFactory;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
-use Magento\Framework\DB\Transaction;
+use Magento\Framework\DB\TransactionFactory;
 use Magento\Framework\Encryption\EncryptorInterface;
+use Magento\Framework\Escaper;
+use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Framework\Pricing\Helper\Data as PriceHelper;
 use Magento\Framework\Url;
+use Magento\Sales\Model\OrderFactory;
 use Magento\Sales\Model\OrderRepository;
+use Magento\Sales\Model\ResourceModel\Order as OrderResource;
 use Magento\Store\Model\StoreManagerInterface;
 use Magento\Store\Model\StoresConfig;
 use PHPUnit\Framework\TestCase;
@@ -88,7 +92,9 @@ class PairingTokenTest extends TestCase
             $resource,
             $this->createMock(ScopeConfigInterface::class),
             $this->createMock(OrderRepository::class),
-            $this->createMock(Transaction::class),
+            $this->createMock(OrderFactory::class),
+            $this->createMock(OrderResource::class),
+            $this->createMock(TransactionFactory::class),
             $this->createMock(LoggerInterface::class),
             $this->createMock(Url::class),
             $this->createMock(StoreManagerInterface::class),
@@ -99,7 +105,9 @@ class PairingTokenTest extends TestCase
             $this->createMock(StoresConfig::class),
             $this->createMock(ReinitableConfigInterface::class),
             $this->createMock(PriceHelper::class),
-            $this->createMock(EncryptorInterface::class)
+            $this->createMock(EncryptorInterface::class),
+            new Escaper(),
+            $this->createMock(LockManagerInterface::class)
         );
     }
 
