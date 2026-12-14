@@ -1383,8 +1383,14 @@ class BTCPayService
 
         // An invoice can be paid with several payment methods/currencies
         // (e.g. on-chain and Lightning both paid). Record one entry per
-        // currency instead of failing the whole webhook.
-        $payments = [];
+        // currency instead of failing the whole webhook. BTCPay mirrors the
+        // invoice's paid amount onto every payment method of the invoice
+        // (only the method that actually received the payment carries
+        // "payments" entries), so methods without payment entries are only
+        // used as a fallback and deduplicated.
+        $paidMethods = [];
+        $mirrorMethods = [];
+        $seenMirrors = [];
         foreach ($paymentMethods as $paymentMethod) {
             $pmData = $paymentMethod->getData();
 
@@ -1404,14 +1410,26 @@ class BTCPayService
             $rate = (string)($pmData['rate'] ?? '0');
             $amountPaid = bcmul($rate, (string)$totalPaid);
 
-            $payments[] = [
+            $entry = [
                 'currency' => $currency,
                 'amount_received' => (string)$totalPaid,
                 'rate' => $rate,
                 'amount_paid_store_currency' => $this->getFormattedPrice((int)$magentoStoreId, (float)$amountPaid),
             ];
+
+            $actualPayments = is_array($pmData['payments'] ?? null) ? count($pmData['payments']) : 0;
+            if ($actualPayments > 0) {
+                $paidMethods[] = $entry;
+            } else {
+                $mirrorKey = $entry['currency'] . '|' . $entry['amount_received'] . '|' . $entry['rate'];
+                if (!isset($seenMirrors[$mirrorKey])) {
+                    $seenMirrors[$mirrorKey] = true;
+                    $mirrorMethods[] = $entry;
+                }
+            }
         }
 
+        $payments = $paidMethods !== [] ? $paidMethods : $mirrorMethods;
         if ($payments === []) {
             return $r;
         }
