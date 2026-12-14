@@ -272,6 +272,18 @@ class WebhookSecretTest extends TestCase
         self::assertSame('decrypted-secret', $this->service->getStoredWebhookSecret());
     }
 
+    public function testHasStoreWebhookSecretReflectsStoreScopeOnly(): void
+    {
+        // Legacy default-scope secret does not count as a per-store secret.
+        $this->defaultScopeValue = '0:3:legacy-secret';
+        self::assertFalse($this->service->hasStoreWebhookSecret(1));
+        self::assertFalse($this->service->hasStoreWebhookSecret(0));
+
+        $this->storeScopeValues = [1 => '0:3:store-secret'];
+        self::assertTrue($this->service->hasStoreWebhookSecret(1));
+        self::assertFalse($this->service->hasStoreWebhookSecret(2));
+    }
+
     public function testSecretsForBtcPayStoreResolvesOwningStore(): void
     {
         $this->defaultScopeValue = '0:3:legacy-secret';

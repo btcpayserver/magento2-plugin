@@ -1009,7 +1009,7 @@ class BTCPayService
         if ($btcPayStoreId) {
             $url = $this->getWebhookUrl($magentoStoreId);
             try {
-                $data = $client->createWebhook($btcPayStoreId, $url, null, $this->getWebhookSecret($magentoStoreId));
+                $data = $client->createWebhook($btcPayStoreId, $url, null, $this->getOrCreateStoreWebhookSecret($magentoStoreId));
                 return $data->getData();
             } catch (\Exception $e) {
                 return null;
@@ -1261,6 +1261,61 @@ class BTCPayService
     public function createWebhookSecret(): string
     {
         return bin2hex(random_bytes(32));
+    }
+
+    /**
+     * True when this Magento store has its own webhook secret (per-store
+     * scope). Installs still using the legacy default-scope secret return
+     * false; their webhooks should be re-registered to complete the
+     * per-store-secret migration.
+     */
+    public function hasStoreWebhookSecret(int $magentoStoreId): bool
+    {
+        if ($magentoStoreId > 0) {
+            $stored = $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_SECRET, 'stores', $magentoStoreId);
+            if (is_string($stored) && $stored !== '') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    /**
+     * Secret to register a webhook with: the store's own per-store secret if
+     * one exists, otherwise a freshly generated one saved at store scope.
+     * Never falls back to the legacy default-scope secret for creation - that
+     * would keep the global shared secret alive on upgraded installs.
+     */
+    private function getOrCreateStoreWebhookSecret(int $magentoStoreId): string
+    {
+        if ($magentoStoreId > 0) {
+            $stored = $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_SECRET, 'stores', $magentoStoreId);
+            if (is_string($stored) && $stored !== '') {
+                $decrypted = $this->decryptConfigValue($stored);
+                if (is_string($decrypted) && $decrypted !== '') {
+                    return $decrypted;
+                }
+            }
+        }
+
+        $secret = $this->createWebhookSecret();
+
+        if ($magentoStoreId > 0) {
+            $scope = 'stores';
+            $scopeId = $magentoStoreId;
+        } else {
+            $scope = 'default';
+            $scopeId = 0;
+        }
+        $this->configWriter->save(
+            self::CONFIG_WEBHOOK_SECRET,
+            $this->encryptor->encrypt($secret),
+            $scope,
+            $scopeId
+        );
+
+        return $secret;
     }
 
     public function deleteWebhook(int $magentoStoreId, string $btcStoreId, string $webhookId, string $apiKey)

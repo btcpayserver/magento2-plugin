@@ -234,7 +234,24 @@ class Data
                                 if ($webhookData['authorizedEvents']['everything'] === true) {
                                     $url = $this->btcPayService->getWebhookUrl($magentoStoreId);
                                     if ($webhookData['url'] === $url) {
-                                        return true;
+                                        if ($this->btcPayService->hasStoreWebhookSecret($magentoStoreId)) {
+                                            return true;
+                                        }
+
+                                        // The webhook is still registered with the
+                                        // legacy global default-scope secret (pre
+                                        // per-store-secret installs). BTCPay only
+                                        // reveals the secret at creation, so the
+                                        // one-time migration is to re-register the
+                                        // webhook with a fresh per-store secret.
+                                        $this->btcPayService->deleteWebhook($magentoStoreId, $btcPayStoreId, $webhookData['id'], $apiKey);
+                                        try {
+                                            $webhook = $this->btcPayService->createWebhook($magentoStoreId, $apiKey);
+                                            return (bool)$webhook;
+                                        } catch (CannotCreateWebhook $e) {
+                                            $this->logger->error($e);
+                                            return false;
+                                        }
                                     }
                                 }
                             }

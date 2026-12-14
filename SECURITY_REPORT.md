@@ -362,16 +362,34 @@ multi-coin stores are recorded and no longer retry forever.
 
 ## Verification status
 
-- Module PHPUnit suite: **63 tests, 202 assertions, 0 failures** on the
+- Module PHPUnit suite: **64 tests, 206 assertions, 0 failures** on the
   2026-12-13 fix branch (was 48 tests / 135 assertions). New coverage:
   per-store secret resolution and precedence, store-bound webhook signature
   verification (unknown store, wrong-store secret, missing store id all
   rejected), restore lock failure / paid-order skip / invoice skip /
-  unlock-on-exception paths. The remaining PHPUnit "notices" are PHP 8.5
-  deprecation notices raised inside Magento core and are pre-existing.
+  unlock-on-exception paths, and `hasStoreWebhookSecret()`. The remaining
+  PHPUnit "notices" are PHP 8.5 deprecation notices raised inside Magento
+  core and are pre-existing.
 - `bin/magento setup:di:compile` passes with the new constructor signatures.
 - `setup:upgrade` applies the encryption data patches idempotently and creates
   `btcpay_webhook_deliveries`; encrypted values decrypt to the expected format.
+- **Live verification 2026-12-14** on the migrated dev install, published at
+  `https://magento2.dev.nogw.xyz` (frp tunnel, base URLs cut over from the
+  retired ngrok domain): web smoke test proved the store-bound verification —
+  a payload for the store's BTCPay store ID signed with the new per-store
+  secret returns `200 true`, the same payload signed with the retired legacy
+  default-scope secret is rejected with Access Denied, unsigned requests fail
+  at the application level (no redirect), and redelivery dedup keeps a single
+  `btcpay_webhook_deliveries` row.
+- **Legacy-secret migration**: BTCPay only reveals the webhook secret at
+  creation, so `installWebhookIfNeeded()` now re-registers a webhook that is
+  still signed with the legacy global secret (checked via
+  `hasStoreWebhookSecret()`), and `createWebhook()` always mints/uses a fresh
+  per-store secret via `getOrCreateStoreWebhookSecret()` instead of falling
+  back to the legacy value. Migration happens automatically the first time
+  the plugin checks the installation per store; it was exercised live on the
+  dev install (webhook recreated, per-store secret stored, legacy secret
+  rejected afterwards).
 - A full live checkout (order → invoice → settlement → webhook → return) and a
   Magento database-backed integration test are still required before production
   deployment.
