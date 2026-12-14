@@ -92,8 +92,6 @@ class Data
         }
 
         if ($errors === false) {
-            $secret = $this->btcPayService->getWebhookSecret($magentoStoreId);
-
             $errors = [];
 
             $myPermissions = $this->btcPayService->getApiKeyPermissions('default', 0);
@@ -247,15 +245,19 @@ class Data
                         // Healthy means exactly one webhook for this store's URL,
                         // enabled with automatic redelivery for all events, signed
                         // with this store's own per-store secret, and matching the
-                        // webhook ID stored locally with that secret (when known).
+                        // webhook ID stored locally with that secret. A missing
+                        // stored webhook ID is NOT tolerated: a locally created
+                        // secret (e.g. from a config restore) may not match the
+                        // secret the remote webhook was registered with, and only
+                        // a matching stored ID proves the pairing. Migration
+                        // re-registers and stores both, atomically.
                         $storedWebhookId = $this->btcPayService->getStoredWebhookId($magentoStoreId);
                         $healthy = count($webhooks) === 1
                             && ($webhooks[0]['enabled'] ?? false) === true
                             && ($webhooks[0]['automaticRedelivery'] ?? false) === true
                             && (($webhooks[0]['authorizedEvents']['everything'] ?? false) === true)
                             && $this->btcPayService->hasStoreWebhookSecret($magentoStoreId)
-                            && ($storedWebhookId === null
-                                || (string)$storedWebhookId === (string)($webhooks[0]['id'] ?? ''));
+                            && (string)$storedWebhookId === (string)($webhooks[0]['id'] ?? '');
 
                         if ($healthy) {
                             return true;

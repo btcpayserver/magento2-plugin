@@ -18,7 +18,6 @@ class DataTest extends TestCase
     public function testSuperfluousPermissionIsEscapedInInstallationError(): void
     {
         $btcPayService = $this->createMock(BTCPayService::class);
-        $btcPayService->method('getWebhookSecret')->willReturn('secret');
         $btcPayService->method('getApiKeyPermissions')->willReturn([
             'btcpay.store.canviewinvoices',
             '<script>alert(1)</script>',
@@ -36,7 +35,6 @@ class DataTest extends TestCase
         $maliciousStoreId = '<script>alert(2)</script>';
 
         $btcPayService = $this->createMock(BTCPayService::class);
-        $btcPayService->method('getWebhookSecret')->willReturn('secret');
         $btcPayService->method('getApiKeyPermissions')->willReturn([
             'btcpay.store.canviewinvoices:' . $maliciousStoreId,
         ]);
@@ -59,6 +57,82 @@ class DataTest extends TestCase
             'decrypted-secret',
             $this->createHelper($btcPayService)->getWebhookSecret()
         );
+    }
+
+    /**
+     * @param array<string, mixed> $webhookData
+     */
+    private function createInstallServiceMock(array $webhookData, ?string $storedWebhookId, bool $expectsMigration): BTCPayService
+    {
+        $btcPayService = $this->createMock(BTCPayService::class);
+        $btcPayService->method('getApiKey')->willReturn('api-key');
+        $btcPayService->method('getBtcPayStore')->willReturn('btc-store-1');
+        $btcPayService->method('getWebhookUrl')->willReturn('https://shop.example/rest/V2/btcpay/webhook');
+        $btcPayService->method('getAllWebhooksForStoreUrl')->willReturn($webhookData === [] ? [] : [$webhookData]);
+        $btcPayService->method('hasStoreWebhookSecret')->willReturn(true);
+        $btcPayService->method('getStoredWebhookId')->willReturn($storedWebhookId);
+
+        if ($expectsMigration) {
+            $btcPayService->expects(self::once())
+                ->method('migrateLegacyWebhookSecret')
+                ->willReturn(true);
+        } else {
+            $btcPayService->expects(self::never())
+                ->method('migrateLegacyWebhookSecret');
+        }
+
+        return $btcPayService;
+    }
+
+    private function healthyWebhookData(): array
+    {
+        return [
+            'id' => 'webhook-1',
+            'enabled' => true,
+            'automaticRedelivery' => true,
+            'authorizedEvents' => ['everything' => true, 'specificEvents' => []],
+            'url' => 'https://shop.example/rest/V2/btcpay/webhook',
+        ];
+    }
+
+    public function testHealthyWebhookWithMatchingStoredIdIsAccepted(): void
+    {
+        $btcPayService = $this->createInstallServiceMock($this->healthyWebhookData(), 'webhook-1', false);
+
+        self::assertTrue($this->createHelper($btcPayService)->installWebhookIfNeeded(1, true));
+    }
+
+    public function testMissingStoredWebhookIdIsTreatedAsNeedingMigration(): void
+    {
+        // A remote webhook exists but no local registration: a locally created
+        // secret may not match the remote webhook's secret, so the helper must
+        // migrate (re-register + store both atomically) instead of reporting
+        // a healthy installation.
+        $btcPayService = $this->createInstallServiceMock($this->healthyWebhookData(), null, true);
+
+        self::assertTrue($this->createHelper($btcPayService)->installWebhookIfNeeded(1, true));
+    }
+
+    public function testMissingStoredWebhookIdIsReportedUnhealthyWithoutAutoCreate(): void
+    {
+        $btcPayService = $this->createInstallServiceMock($this->healthyWebhookData(), null, false);
+
+        self::assertFalse($this->createHelper($btcPayService)->installWebhookIfNeeded(1, false));
+    }
+
+    public function testMismatchedStoredWebhookIdIsTreatedAsNeedingMigration(): void
+    {
+        $btcPayService = $this->createInstallServiceMock($this->healthyWebhookData(), 'other-webhook', true);
+
+        self::assertTrue($this->createHelper($btcPayService)->installWebhookIfNeeded(1, true));
+    }
+
+    public function testMissingWebhookIsNotCreatedWithoutAutoCreate(): void
+    {
+        $btcPayService = $this->createInstallServiceMock([], 'webhook-1', false);
+        $btcPayService->expects(self::never())->method('createWebhook');
+
+        self::assertFalse($this->createHelper($btcPayService)->installWebhookIfNeeded(1, false));
     }
 
     private function createHelper(BTCPayService $btcPayService): Data
