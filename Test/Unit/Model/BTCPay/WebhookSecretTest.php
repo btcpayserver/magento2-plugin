@@ -59,6 +59,14 @@ class WebhookSecretTest extends TestCase
     private $savedValues = [];
 
     /**
+     * Optional hook invoked on every config save before recording; lets tests
+     * fail a specific write (e.g. simulate the second write failing).
+     *
+     * @var callable|null
+     */
+    private $saveHook;
+
+    /**
      * @var WriterInterface
      */
     private $configWriter;
@@ -74,6 +82,16 @@ class WebhookSecretTest extends TestCase
     private $storesConfig;
 
     /**
+     * @var ScopeConfigInterface
+     */
+    private $scopeConfig;
+
+    /**
+     * @var AdapterInterface
+     */
+    private $adapter;
+
+    /**
      * @var BTCPayService
      */
     private $service;
@@ -84,6 +102,7 @@ class WebhookSecretTest extends TestCase
         $this->storeScopeValues = [];
         $this->btcPayStores = [];
         $this->savedValues = [];
+        $this->saveHook = null;
 
         $collection = $this->createMock(Collection::class);
         // Strict eq-filter mock: mirrors the real collection semantics
@@ -151,13 +170,17 @@ class WebhookSecretTest extends TestCase
 
         $this->configWriter = $this->createMock(WriterInterface::class);
         $this->configWriter->method('save')->willReturnCallback(function ($path, $value, $scope = 'default', $scopeId = 0) {
+            if ($this->saveHook !== null) {
+                ($this->saveHook)($path, $value, $scope, $scopeId);
+            }
             $this->savedValues[] = [$path, (string)$value, (string)$scope, (int)$scopeId];
         });
 
         $this->encryptor = $this->createMock(EncryptorInterface::class);
 
+        $this->adapter = $this->createMock(AdapterInterface::class);
         $resource = $this->createMock(ResourceConnection::class);
-        $resource->method('getConnection')->willReturn($this->createMock(AdapterInterface::class));
+        $resource->method('getConnection')->willReturn($this->adapter);
 
         $this->storesConfig = $this->createMock(StoresConfig::class);
         $this->storesConfig->method('getStoresConfigByPath')->willReturnCallback(
@@ -169,9 +192,11 @@ class WebhookSecretTest extends TestCase
             }
         );
 
+        $this->scopeConfig = $this->createMock(ScopeConfigInterface::class);
+
         $this->service = new BTCPayService(
             $resource,
-            $this->createMock(ScopeConfigInterface::class),
+            $this->scopeConfig,
             $this->createMock(OrderRepository::class),
             $this->createMock(OrderFactory::class),
             $this->createMock(OrderResource::class),
@@ -356,5 +381,106 @@ class WebhookSecretTest extends TestCase
         self::assertCount(2, $secrets);
         self::assertContains('store-a-plain', $secrets);
         self::assertContains('legacy-plain', $secrets);
+    }
+
+    /**
+     * @param array<int, string> $btcPayStores
+     * @param array<int, string> $baseUrls
+     */
+    private function stubStoreConfiguration(array $btcPayStores, array $baseUrls): void
+    {
+        $this->btcPayStores = $btcPayStores;
+        $this->scopeConfig->method('getValue')->willReturnCallback(
+            function (string $path, $scope, $scopeId) use ($btcPayStores, $baseUrls) {
+                $storeId = (int)$scopeId;
+                if ($path === 'payment/btcpay/btcpay_store_id') {
+                    return $btcPayStores[$storeId] ?? null;
+                }
+                if ($path === 'web/secure/base_url') {
+                    return $baseUrls[$storeId] ?? null;
+                }
+                return null;
+            }
+        );
+    }
+
+    public function testStoreIdsSharingWebhookUrlMatchesBtcPayStoreAndUrl(): void
+    {
+        $this->stubStoreConfiguration(
+            [1 => 'btcpay-a', 2 => 'btcpay-a', 3 => 'btcpay-b', 4 => 'btcpay-a', 0 => ''],
+            [1 => 'https://shop.example/', 2 => 'https://shop.example/', 3 => 'https://shop.example/', 4 => 'https://other.example/']
+        );
+
+        // Stores 1 and 2 share the BTCPay store AND the webhook URL.
+        self::assertEqualsCanonicalizing([1, 2], $this->service->getStoreIdsSharingWebhookUrl(1));
+        self::assertEqualsCanonicalizing([1, 2], $this->service->getStoreIdsSharingWebhookUrl(2));
+
+        // Different BTCPay store.
+        self::assertEqualsCanonicalizing([3], $this->service->getStoreIdsSharingWebhookUrl(3));
+
+        // Same BTCPay store but a different webhook URL.
+        self::assertEqualsCanonicalizing([4], $this->service->getStoreIdsSharingWebhookUrl(4));
+    }
+
+    public function testStoreIdsSharingWebhookUrlWithUnconfiguredStore(): void
+    {
+        $this->stubStoreConfiguration([1 => 'btcpay-a'], [1 => 'https://shop.example/']);
+
+        // Store 9 has no BTCPay store configured: only itself.
+        self::assertSame([9], $this->service->getStoreIdsSharingWebhookUrl(9));
+    }
+
+    public function testWebhookRegistrationIsSavedForAllSharingStores(): void
+    {
+        $this->stubStoreConfiguration(
+            [1 => 'btcpay-a', 2 => 'btcpay-a', 0 => ''],
+            [1 => 'https://shop.example/', 2 => 'https://shop.example/']
+        );
+        $this->encryptor->method('encrypt')->willReturn('0:3:encrypted');
+
+        $this->adapter->expects(self::once())->method('commit');
+
+        $method = new \ReflectionMethod(BTCPayService::class, 'saveStoreWebhookRegistration');
+        $method->invoke($this->service, 1, 'plain-secret', 'webhook-id-1');
+
+        // Secret + webhook ID written for both sharing stores, in one
+        // transaction (order follows the store iteration, compared sorted).
+        $expected = [
+            [BTCPayService::CONFIG_WEBHOOK_SECRET, '0:3:encrypted', 'stores', 1],
+            [BTCPayService::CONFIG_WEBHOOK_ID, 'webhook-id-1', 'stores', 1],
+            [BTCPayService::CONFIG_WEBHOOK_SECRET, '0:3:encrypted', 'stores', 2],
+            [BTCPayService::CONFIG_WEBHOOK_ID, 'webhook-id-1', 'stores', 2],
+        ];
+        $sortRows = static function (array $rows): array {
+            usort($rows, static fn (array $a, array $b): int => strcmp(json_encode($a), json_encode($b)));
+            return $rows;
+        };
+        self::assertSame($sortRows($expected), $sortRows($this->savedValues));
+    }
+
+    public function testWebhookRegistrationWritesAreAtomic(): void
+    {
+        $this->stubStoreConfiguration([1 => 'btcpay-a'], [1 => 'https://shop.example/']);
+        $this->encryptor->method('encrypt')->willReturn('0:3:encrypted');
+
+        $saveCount = 0;
+        $this->saveHook = function () use (&$saveCount) {
+            $saveCount++;
+            if ($saveCount === 2) {
+                // The webhook ID write fails after the secret write succeeded.
+                throw new \RuntimeException('DB write failed');
+            }
+        };
+
+        $this->adapter->expects(self::once())->method('beginTransaction');
+        $this->adapter->expects(self::once())->method('rollBack');
+        $this->adapter->expects(self::never())->method('commit');
+
+        $method = new \ReflectionMethod(BTCPayService::class, 'saveStoreWebhookRegistration');
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('DB write failed');
+
+        $method->invoke($this->service, 1, 'plain-secret', 'webhook-id-1');
     }
 }

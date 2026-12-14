@@ -1194,28 +1194,81 @@ class BTCPayService
      * Persist the webhook registration for one Magento store: the secret
      * (encrypted at rest) and the BTCPay webhook ID it belongs to. Store
      * 0/admin falls back to the default scope.
+     *
+     * The webhook itself is a property of the BTCPay store ID + webhook URL
+     * combination, not of a single Magento store view: every Magento store
+     * sharing that combination uses the same webhook and the same secret. The
+     * registration is therefore written for ALL of them — storing it for one
+     * store only would make parallel store views see each other's webhook ID
+     * as drift and rotate webhooks forever.
+     *
+     * Secret and webhook ID are written atomically: a partial failure must not
+     * leave a new secret paired with a stale/missing webhook ID while the old
+     * webhook stays active in BTCPay.
      */
     private function saveStoreWebhookRegistration(int $magentoStoreId, string $secret, string $webhookId): void
     {
-        if ($magentoStoreId > 0) {
-            $scope = 'stores';
-            $scopeId = $magentoStoreId;
-        } else {
-            $scope = 'default';
-            $scopeId = 0;
+        $this->db->beginTransaction();
+        try {
+            foreach ($this->getStoreIdsSharingWebhookUrl($magentoStoreId) as $storeId) {
+                if ($storeId > 0) {
+                    $scope = 'stores';
+                    $scopeId = $storeId;
+                } else {
+                    $scope = 'default';
+                    $scopeId = 0;
+                }
+                $this->configWriter->save(
+                    self::CONFIG_WEBHOOK_SECRET,
+                    $this->encryptor->encrypt($secret),
+                    $scope,
+                    $scopeId
+                );
+                $this->configWriter->save(
+                    self::CONFIG_WEBHOOK_ID,
+                    $webhookId,
+                    $scope,
+                    $scopeId
+                );
+            }
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            $this->db->rollBack();
+            throw $e;
         }
-        $this->configWriter->save(
-            self::CONFIG_WEBHOOK_SECRET,
-            $this->encryptor->encrypt($secret),
-            $scope,
-            $scopeId
-        );
-        $this->configWriter->save(
-            self::CONFIG_WEBHOOK_ID,
-            $webhookId,
-            $scope,
-            $scopeId
-        );
+    }
+
+    /**
+     * All Magento store IDs whose BTCPay store ID and webhook URL match the
+     * given store's — always includes the given store itself. Those stores
+     * share one webhook and one secret.
+     *
+     * @return int[]
+     */
+    public function getStoreIdsSharingWebhookUrl(int $magentoStoreId): array
+    {
+        $btcPayStoreId = $this->getBtcPayStore($magentoStoreId);
+        if (!$btcPayStoreId) {
+            return [$magentoStoreId];
+        }
+
+        $url = $this->getWebhookUrl($magentoStoreId);
+        $storeIds = [$magentoStoreId];
+
+        foreach ($this->storesConfig->getStoresConfigByPath('payment/btcpay/btcpay_store_id') as $candidateId => $candidateBtcPayStoreId) {
+            $candidateId = (int)$candidateId;
+            if ($candidateId === $magentoStoreId
+                || $candidateId === 0
+                || (string)$candidateBtcPayStoreId !== (string)$btcPayStoreId
+            ) {
+                continue;
+            }
+            if ($this->getWebhookUrl($candidateId) === $url) {
+                $storeIds[] = $candidateId;
+            }
+        }
+
+        return $storeIds;
     }
 
     /**

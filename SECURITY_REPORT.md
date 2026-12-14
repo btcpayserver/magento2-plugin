@@ -362,15 +362,17 @@ multi-coin stores are recorded and no longer retry forever.
 
 ## Verification status
 
-- Module PHPUnit suite: **67 tests, 216 assertions, 0 failures** on the
+- Module PHPUnit suite: **72 tests, 234 assertions, 0 failures** on the
   2026-12-13 fix branch (was 48 tests / 135 assertions). New coverage:
   per-store secret resolution and precedence with strict eq-filter collection
   mocks, store-bound webhook signature verification (unknown store,
   wrong-store secret, missing store id all rejected), restore lock failure /
-  paid-order skip / invoice skip / unlock-on-exception paths, and the
-  delivery tracker's processing/completed lifecycle including orphan-claim
-  stealing. The remaining PHPUnit "notices" are PHP 8.5 deprecation notices
-  raised inside Magento core and are pre-existing.
+  paid-order skip / invoice skip / unlock-on-exception paths, the delivery
+  tracker's acquired/processing/completed lifecycle including orphan-claim
+  stealing, shared-webhook-url sibling resolution, and the atomicity of the
+  webhook secret + webhook ID registration. The remaining PHPUnit "notices"
+  are PHP 8.5 deprecation notices raised inside Magento core and are
+  pre-existing.
 - `bin/magento setup:di:compile` passes with the new constructor signatures.
 - `setup:upgrade` applies the encryption data patches idempotently, creates
   `btcpay_webhook_deliveries` and upgrades it to 2.0.4 (claim `status`
