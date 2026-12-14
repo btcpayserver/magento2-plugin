@@ -26,6 +26,7 @@ use Magento\Store\Model\StoresConfig;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Storefront\BTCPay\Model\BTCPay\BTCPayService;
+use Storefront\BTCPay\Model\Webhook\DeliveryTracker;
 
 class PairingTokenTest extends TestCase
 {
@@ -128,7 +129,8 @@ class PairingTokenTest extends TestCase
             $this->createMock(PriceHelper::class),
             $this->createMock(EncryptorInterface::class),
             new Escaper(),
-            $this->createMock(LockManagerInterface::class)
+            $this->createMock(LockManagerInterface::class),
+            $this->createMock(DeliveryTracker::class)
         );
     }
 

@@ -26,6 +26,7 @@ use Magento\Store\Model\StoresConfig;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Storefront\BTCPay\Model\BTCPay\BTCPayService;
+use Storefront\BTCPay\Model\Webhook\DeliveryTracker;
 
 class WebhookSecretTest extends TestCase
 {
@@ -187,7 +188,8 @@ class WebhookSecretTest extends TestCase
             $this->createMock(PriceHelper::class),
             $this->encryptor,
             new Escaper(),
-            $this->createMock(LockManagerInterface::class)
+            $this->createMock(LockManagerInterface::class),
+            $this->createMock(DeliveryTracker::class)
         );
     }
 

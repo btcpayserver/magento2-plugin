@@ -92,6 +92,10 @@ class UpgradeSchema implements UpgradeSchemaInterface
             $this->addWebhookDeliveryStatus($setup);
         }
 
+        if (version_compare($context->getVersion(), "2.0.5", "<")) {
+            $this->addInvoiceRecoveryStamp($setup);
+        }
+
         $setup->endSetup();
     }
 
@@ -165,6 +169,29 @@ class UpgradeSchema implements UpgradeSchemaInterface
             'default' => 'completed',
             'comment' => 'Claim status: processing or completed',
             'after' => 'event_type',
+        ]);
+    }
+
+    /**
+     * Stamp for settlement-recovery checks: rows already stored as Settled
+     * whose order has no Magento invoice are recovered once by the cron and
+     * then stamped, so they are not re-fetched from BTCPay on every run.
+     */
+    private function addInvoiceRecoveryStamp(SchemaSetupInterface $setup): void
+    {
+        $connection = $setup->getConnection();
+        $tableName = $setup->getTable('btcpay_invoices');
+
+        if (!$connection->isTableExists($tableName) || $connection->tableColumnExists($tableName, 'recovered_at')) {
+            return;
+        }
+
+        $connection->addColumn($tableName, 'recovered_at', [
+            'type' => Table::TYPE_TIMESTAMP,
+            'nullable' => true,
+            'default' => null,
+            'comment' => 'Settlement recovery checked at',
+            'after' => 'status',
         ]);
     }
 

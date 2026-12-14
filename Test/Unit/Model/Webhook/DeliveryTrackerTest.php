@@ -51,10 +51,10 @@ class DeliveryTrackerTest extends TestCase
                     && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $data['created_at']) === 1;
             }));
 
-        self::assertTrue($this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
+        self::assertSame(DeliveryTracker::CLAIM_ACQUIRED, $this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
     }
 
-    public function testCompletedDeliveryIsNotClaimedAgain(): void
+    public function testCompletedDeliveryIsReportedAsCompleted(): void
     {
         $this->adapter->method('delete');
         $this->adapter->method('insert')->willThrowException(new \Exception('Duplicate entry'));
@@ -62,10 +62,10 @@ class DeliveryTrackerTest extends TestCase
         $this->adapter->method('update')->willReturn(0);
         $this->mockFetchOne('completed');
 
-        self::assertFalse($this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
+        self::assertSame(DeliveryTracker::CLAIM_COMPLETED, $this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
     }
 
-    public function testInFlightProcessingClaimIsNotStolen(): void
+    public function testInFlightProcessingClaimIsReportedAsProcessing(): void
     {
         $this->adapter->method('delete');
         $this->adapter->method('insert')->willThrowException(new \Exception('Duplicate entry'));
@@ -83,7 +83,7 @@ class DeliveryTrackerTest extends TestCase
             ->willReturn(0);
         $this->mockFetchOne('processing');
 
-        self::assertFalse($this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
+        self::assertSame(DeliveryTracker::CLAIM_PROCESSING, $this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
     }
 
     public function testOrphanedProcessingClaimIsStolenAfterTtl(): void
@@ -94,7 +94,7 @@ class DeliveryTrackerTest extends TestCase
         // exactly one concurrent retry.
         $this->adapter->expects(self::once())->method('update')->willReturn(1);
 
-        self::assertTrue($this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
+        self::assertSame(DeliveryTracker::CLAIM_ACQUIRED, $this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
     }
 
     public function testClaimFailureIsRethrownWhenDeliveryIsNotStored(): void

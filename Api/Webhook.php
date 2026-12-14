@@ -123,23 +123,33 @@ class Webhook implements WebhookInterface
                     $logPayment = true;
                 }
 
-                if ($deliveryId !== null
-                    && !$this->deliveryTracker->claim($deliveryId, $btcpayInvoiceId, $dataType)
-                ) {
-                    // This delivery was already processed. Do not touch the
-                    // invoice, the order, or the local invoice record again.
-                    return true;
+                if ($deliveryId !== null) {
+                    $claim = $this->deliveryTracker->claim($deliveryId, $btcpayInvoiceId, $dataType);
+
+                    if ($claim === DeliveryTracker::CLAIM_COMPLETED) {
+                        // This delivery was already fully processed. Do not
+                        // touch the invoice, the order, or the local
+                        // invoice record again.
+                        return true;
+                    }
+
+                    if ($claim === DeliveryTracker::CLAIM_PROCESSING) {
+                        // Another request is processing this delivery (or a
+                        // worker died mid-processing and its claim is not
+                        // stale yet). Answer with an error so BTCPay
+                        // redelivers: acknowledging here would swallow the
+                        // event, because BTCPay's fast retries (10 s / 1 min)
+                        // all land inside the claim TTL and would stop
+                        // retrying after the last one.
+                        throw new RuntimeException('BTCPay webhook delivery is already being processed.');
+                    }
                 }
 
                 try {
-                    $this->btcPayService->updateInvoice($btcpayStoreId, $btcpayInvoiceId, $logPayment);
-                    if ($deliveryId !== null) {
-                        // Processing committed: remember the delivery as fully
-                        // processed. A crash before this point leaves the claim
-                        // "processing", which a retrying delivery can steal
-                        // after a TTL instead of skipping the event.
-                        $this->deliveryTracker->markProcessed($deliveryId);
-                    }
+                    // markProcessed() for the claim runs inside the same DB
+                    // transaction as the order processing, so a crash after
+                    // the commit can never produce duplicate side effects.
+                    $this->btcPayService->updateInvoice($btcpayStoreId, $btcpayInvoiceId, $logPayment, $deliveryId);
                 } catch (\Throwable $e) {
                     if ($deliveryId !== null) {
                         // Processing failed, so allow BTCPay to retry.

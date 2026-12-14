@@ -68,6 +68,9 @@ class DataTest extends TestCase
             return htmlspecialchars((string)$value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
         });
 
+        $lockManager = $this->createMock(\Magento\Framework\Lock\LockManagerInterface::class);
+        $lockManager->method('lock')->willReturn(true);
+
         return new Data(
             $btcPayService,
             $this->createMock(ScopeConfigInterface::class),
@@ -75,7 +78,8 @@ class DataTest extends TestCase
             $this->createMock(LoggerInterface::class),
             $this->createMock(StoreRepositoryInterface::class),
             $this->createMock(StoreManagerInterface::class),
-            $escaper
+            $escaper,
+            $lockManager
         );
     }
 }
