@@ -36,15 +36,19 @@ use Magento\Framework\App\Config\ValueFactory;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
-use Magento\Framework\DB\Transaction;
+use Magento\Framework\DB\TransactionFactory;
 use Magento\Framework\Encryption\EncryptorInterface;
+use Magento\Framework\Escaper;
 use Magento\Framework\Exception\InputException;
 use Magento\Framework\Exception\LocalizedException;
 use Magento\Framework\Exception\NoSuchEntityException;
+use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Framework\Pricing\Helper\Data;
 use Magento\Framework\Url;
 use Magento\Sales\Model\Order;
+use Magento\Sales\Model\OrderFactory;
 use Magento\Sales\Model\OrderRepository;
+use Magento\Sales\Model\ResourceModel\Order as OrderResource;
 use Magento\Store\Model\ScopeInterface;
 use Magento\Store\Model\StoreManagerInterface;
 use Magento\Store\Model\StoresConfig;
@@ -54,11 +58,13 @@ use Storefront\BTCPay\Model\BTCPay\Exception\ForbiddenException;
 use Storefront\BTCPay\Model\Invoice;
 use Storefront\BTCPay\Model\OrderStatuses;
 use Storefront\BTCPay\Model\Security\PaymentDataValidator;
+use Storefront\BTCPay\Model\Webhook\DeliveryTracker;
 
 class BTCPayService
 {
     const CONFIG_API_KEY = 'payment/btcpay/api_key';
     const CONFIG_WEBHOOK_SECRET = 'payment/btcpay/webhook_secret';
+    const CONFIG_WEBHOOK_ID = 'payment/btcpay/webhook_id';
     const CONFIG_SEND_CUSTOMER_DATA = 'payment/btcpay/send_customer_data';
     const CONFIG_PAIRING_TOKEN = 'payment/btcpay/pairing_token';
 
@@ -66,6 +72,19 @@ class BTCPayService
      * Pairing tokens expire one hour after they have been minted.
      */
     const PAIRING_TOKEN_TTL = 3600;
+
+    /**
+     * Prefix of the per-order lock shared by webhook settlement processing and
+     * the Cart/Restore controller so their mutations cannot interleave.
+     */
+    const ORDER_LOCK_PREFIX = 'btcpay_order_';
+
+    /**
+     * Seconds to wait for a per-order lock before giving up. Callers fail
+     * closed: webhook processing throws (BTCPay retries), Restore redirects
+     * back to the cart.
+     */
+    const ORDER_LOCK_TIMEOUT = 10;
 
     /**
      * @var ScopeConfigInterface
@@ -83,9 +102,20 @@ class BTCPayService
     private $orderRepository;
 
     /**
-     * @var Transaction
+     * @var OrderFactory
      */
-    private $transaction;
+    private $orderFactory;
+
+    /**
+     * @var OrderResource
+     */
+    private $orderResource;
+
+    /**
+     * @var TransactionFactory
+     */
+    private $transactionFactory;
+
     /**
      * @var LoggerInterface
      */
@@ -146,13 +176,30 @@ class BTCPayService
      */
     private $encryptor;
 
+    /**
+     * @var Escaper
+     */
+    private $escaper;
 
-    public function __construct(ResourceConnection $resource, ScopeConfigInterface $scopeConfig, OrderRepository $orderRepository, Transaction $transaction, LoggerInterface $logger, Url $urlBuider, StoreManagerInterface $storeManager, WriterInterface $configWriter, ValueFactory $configValueFactory, CollectionFactory $configCollectionFactory, RequestInterface $request, StoresConfig $storesConfig, ReinitableConfigInterface $reinitableConfig, Data $priceHelper, EncryptorInterface $encryptor)
+    /**
+     * @var LockManagerInterface
+     */
+    private $lockManager;
+
+    /**
+     * @var DeliveryTracker
+     */
+    private $deliveryTracker;
+
+
+    public function __construct(ResourceConnection $resource, ScopeConfigInterface $scopeConfig, OrderRepository $orderRepository, OrderFactory $orderFactory, OrderResource $orderResource, TransactionFactory $transactionFactory, LoggerInterface $logger, Url $urlBuider, StoreManagerInterface $storeManager, WriterInterface $configWriter, ValueFactory $configValueFactory, CollectionFactory $configCollectionFactory, RequestInterface $request, StoresConfig $storesConfig, ReinitableConfigInterface $reinitableConfig, Data $priceHelper, EncryptorInterface $encryptor, Escaper $escaper, LockManagerInterface $lockManager, DeliveryTracker $deliveryTracker)
     {
         $this->scopeConfig = $scopeConfig;
         $this->db = $resource->getConnection();
         $this->orderRepository = $orderRepository;
-        $this->transaction = $transaction;
+        $this->orderFactory = $orderFactory;
+        $this->orderResource = $orderResource;
+        $this->transactionFactory = $transactionFactory;
         $this->logger = $logger;
         $this->urlBuilder = $urlBuider;
         $this->storeManager = $storeManager;
@@ -164,6 +211,9 @@ class BTCPayService
         $this->reinitableConfig = $reinitableConfig;
         $this->priceHelper = $priceHelper;
         $this->encryptor = $encryptor;
+        $this->escaper = $escaper;
+        $this->lockManager = $lockManager;
+        $this->deliveryTracker = $deliveryTracker;
     }
 
     /**
@@ -369,19 +419,58 @@ class BTCPayService
      * @throws NoSuchEntityException
      * @throws \JsonException
      */
-    public function updateInvoice(string $btcPayStoreId, string $invoiceId, $logPayment = false): ?Order
+    public function updateInvoice(string $btcPayStoreId, string $invoiceId, $logPayment = false, ?string $deliveryId = null): ?Order
     {
         $tableName = $this->db->getTableName('btcpay_invoices');
         $select = $this->db->select()->from($tableName)->where('invoice_id = ?', $invoiceId)->where('btcpay_store_id = ?', $btcPayStoreId)->limit(1);
 
         $row = $this->db->fetchRow($select);
-        if ($row) {
-            $orderId = (int)$row['order_id'];
-            /* @var $order Order */
-            $order = $this->orderRepository->get($orderId);
+        if (!$row) {
+            // No invoice record found: a no-op, but the delivery must still be
+            // acknowledged as processed — otherwise its claim would stay
+            // "processing" and every BTCPay retry would be answered with a
+            // retryable error until the TTL steal cycle loops forever.
+            if ($deliveryId !== null) {
+                $this->deliveryTracker->markProcessed($deliveryId);
+            }
+            return null;
+        }
+
+        $orderId = (int)$row['order_id'];
+
+        // Serialize per order FIRST: concurrent webhook deliveries and the
+        // Cart/Restore controller must not interleave with anything below.
+        $lockName = $this->getOrderLockName($orderId);
+        if (!$this->lockManager->lock($lockName, self::ORDER_LOCK_TIMEOUT)) {
+            $this->logger->error('Could not acquire order lock for BTCPay invoice processing.', ['order_id' => $orderId, 'invoice_id' => $invoiceId]);
+            throw new \RuntimeException('Could not acquire order lock for BTCPay invoice processing.');
+        }
+
+        try {
+            // Load the order fresh from the DB: the order repository caches
+            // instances, so a state change committed between the row lookup
+            // above and the lock acquisition (e.g. Cart/Restore canceling the
+            // order) would otherwise be invisible here.
+            /* @var Order $order */
+            $order = $this->orderFactory->create();
+            $this->orderResource->load($order, $orderId);
+            if (!$order->getId()) {
+                // Order row is gone: no-op; acknowledge the delivery claim so
+                // BTCPay retries do not loop (see the not-found branch above).
+                if ($deliveryId !== null) {
+                    $this->deliveryTracker->markProcessed($deliveryId);
+                }
+                return null;
+            }
 
             $magentoStoreId = (int)$order->getStoreId();
 
+            // BTCPay API calls run under the lock (but outside the DB
+            // transaction, which stays short) so the status used below is
+            // current: an event that fetched "Processing" must never store it
+            // after a Settled event already committed, and vice versa a
+            // Settlement arriving while an older delivery waits on the lock is
+            // seen on re-fetch.
             $invoice = $this->getInvoice($invoiceId, $btcPayStoreId, $magentoStoreId);
 
             $this->getPaymentDataValidator()->assertInvoiceMatchesOrder(
@@ -393,137 +482,243 @@ class BTCPayService
 
             $invoiceStatus = $invoice->getStatus();
 
+            $paymentInfo = null;
             if ($logPayment) {
                 $paymentInfo = $this->getPaymentInfo($magentoStoreId, $btcPayStoreId, $invoiceId, $invoice);
-
-                $comment = 'Incoming payment: <br> Total invoice amount in ' . $paymentInfo['invoice_amount']
-                    . '<br> Received: ' . $paymentInfo['amount_paid_store_currency'] . ' - ' . $paymentInfo['amount_received'] . $paymentInfo['currency']
-                    . '<br> Rate at time of payment: 1 ' . $paymentInfo['currency'] . ' = ' . $paymentInfo['rate'] . ' ' . $paymentInfo['store_currency']
-                    . '<br> Payment received: ' . $paymentInfo['paid_at'];
-
-                $status = false;
-                if ($invoice->isPartiallyPaid()) {
-                    // paid partially
-                    $status = OrderStatuses::STATUS_CODE_UNDERPAID;
-                }
-                $order->addCommentToStatusHistory($comment, $status, true);
-                $order->save();
             }
 
-            $where = $this->db->quoteInto('order_id = ?', $orderId) . ' and ' . $this->db->quoteInto('invoice_id = ?', $invoiceId);
-            $rowsChanged = $this->db->update($tableName, ['status' => $invoiceStatus], $where);
+            $changed = false;
+            $modified = false;
 
-            if ($rowsChanged === 1) {
-                switch ($invoiceStatus) {
-                    case BTCPayServerInvoice::STATUS_PROCESSING:
+            $this->db->beginTransaction();
 
-                        if ($invoice->isOverpaid()) {
-                            // overpaid
-                            $overPaidStatus = OrderStatuses::STATUS_CODE_OVERPAID;
-                            $order->addCommentToStatusHistory('Payment underway: overpaid. Not confirmed yet.', $overPaidStatus, true);
-                        } else {
-                            // paid correctly
-                            $paidCorrectlyStatus = OrderStatuses::STATUS_CODE_PAID_CORRECTLY;
-                            $order->addCommentToStatusHistory('Payment underway: paid correctly. Not confirmed yet.', $paidCorrectlyStatus, true);
-                        }
-                        break;
-                    case BTCPayServerInvoice::STATUS_SETTLED:
-                        // 2) Payments are settled (marked or not)
-                        $settledStatus = \Magento\Sales\Model\Order::STATE_PROCESSING;
+            try {
+                // Compare-and-swap: only transition the row when it is not
+                // already at the target status. The status UPDATE and every
+                // order side effect run in one transaction, so a failure in
+                // between rolls both back and a BTCPay redelivery can start
+                // over from a clean state.
+                $rowsChanged = $this->db->update($tableName, ['status' => $invoiceStatus], [
+                    'order_id = ?' => $orderId,
+                    'invoice_id = ?' => $invoiceId,
+                    'status <> ?' => $invoiceStatus,
+                ]);
 
+                $alreadyAtStatus = false;
+                if ($rowsChanged !== 1) {
+                    $currentStatus = $this->db->fetchOne(
+                        $this->db->select()
+                            ->from($tableName, ['status'])
+                            ->where('order_id = ?', $orderId)
+                            ->where('invoice_id = ?', $invoiceId)
+                            ->limit(1)
+                    );
+                    $alreadyAtStatus = is_string($currentStatus) && $currentStatus === $invoiceStatus;
+                }
 
-                        if ($invoice->isOverpaid()) {
-                            $order->addCommentToStatusHistory('Payment confirmed: overpaid.', $settledStatus, true);
-                        } elseif ($order->canInvoice()) {
+                if ($logPayment) {
+                    $modified = $this->addPaymentComment($order, $invoice, $paymentInfo) || $modified;
+                }
 
-                            // You can't be sure of the amount, when marked manually the additionalStatus is set to 'Marked' and has priority over 'Overpaid'
-                            $comment = 'Payment confirmed.';
+                if ($rowsChanged === 1) {
+                    $changed = true;
+                    $modified = true;
 
+                    // The auto-cancel branch below re-fetches invoices from
+                    // BTCPay Server inside the transaction; that is a rare path
+                    // and keeping it here preserves the original semantics.
+                    switch ($invoiceStatus) {
+                        case BTCPayServerInvoice::STATUS_PROCESSING:
+
+                            if ($invoice->isOverpaid()) {
+                                // overpaid
+                                $overPaidStatus = OrderStatuses::STATUS_CODE_OVERPAID;
+                                $order->addCommentToStatusHistory('Payment underway: overpaid. Not confirmed yet.', $overPaidStatus, true);
+                            } else {
+                                // paid correctly
+                                $paidCorrectlyStatus = OrderStatuses::STATUS_CODE_PAID_CORRECTLY;
+                                $order->addCommentToStatusHistory('Payment underway: paid correctly. Not confirmed yet.', $paidCorrectlyStatus, true);
+                            }
+                            break;
+                        case BTCPayServerInvoice::STATUS_SETTLED:
+                            // 2) Payments are settled (marked or not)
+                            $settledStatus = \Magento\Sales\Model\Order::STATE_PROCESSING;
+
+                            if ($order->getState() === \Magento\Sales\Model\Order::STATE_CANCELED) {
+                                // The order was canceled (e.g. Cart/Restore) while
+                                // the payment was settling. Never re-open the
+                                // order silently, but leave the merchant a trail.
+                                $order->addCommentToStatusHistory('Payment confirmed, but the order was already canceled.');
+                                break;
+                            }
+
+                            if ($invoice->isOverpaid()) {
+                                $order->addCommentToStatusHistory('Payment confirmed: overpaid.', $settledStatus, true);
+                            } elseif ($order->canInvoice()) {
+
+                                // You can't be sure of the amount, when marked manually the additionalStatus is set to 'Marked' and has priority over 'Overpaid'
+                                $comment = 'Payment confirmed.';
+
+                                $marked = $invoice->isMarked();
+                                if ($marked) {
+                                    $comment .= ' Marked manually.';
+                                }
+                                $order->addCommentToStatusHistory($comment, $settledStatus, true);
+                                $this->createOrderInvoice($order);
+                            }
+
+                            break;
+                        case BTCPayServerInvoice::STATUS_INVALID:
+                            // 3) Payment invalid (marked or not)
+
+                            //When invalid you can't be sure of the amount either..
+
+                            $invalidStatus = OrderStatuses::STATUS_CODE_INVALID;
+                            $comment = 'Failed to confirm the order. The order will automatically update when the status changes.';
                             $marked = $invoice->isMarked();
                             if ($marked) {
                                 $comment .= ' Marked manually.';
                             }
-                            $order->addCommentToStatusHistory($comment, $settledStatus, true);
-                            $invoice = $order->prepareInvoice();
-                            $invoice->setRequestedCaptureCase(Order\Invoice::CAPTURE_OFFLINE);
-                            $invoice->register();
+                            $order->addCommentToStatusHistory($comment, $invalidStatus, true);
+                            break;
+                        case BTCPayServerInvoice::STATUS_EXPIRED:
 
-                            $invoiceSave = $this->transaction->addObject($invoice)->addObject($invoice->getOrder());
-                            $invoiceSave->save();
-                        }
-
-                        break;
-                    case BTCPayServerInvoice::STATUS_INVALID:
-                        // 3) Payment invalid (marked or not)
-
-                        //When invalid you can't be sure of the amount either..
-
-                        $invalidStatus = OrderStatuses::STATUS_CODE_INVALID;
-                        $comment = 'Failed to confirm the order. The order will automatically update when the status changes.';
-                        $marked = $invoice->isMarked();
-                        if ($marked) {
-                            $comment .= ' Marked manually.';
-                        }
-                        $order->addCommentToStatusHistory($comment, $invalidStatus, true);
-                        break;
-                    case BTCPayServerInvoice::STATUS_EXPIRED:
-
-                        if ($invoice->isPartiallyPaid()) {
-                            //Customer underpaid and the payment has been expired.
-                            $order->addCommentToStatusHistory(('Payment is expired.'));
-                        } else {
-
-                            // Auto-cancel on Expiry
-                            $autoCancel = $this->autoCancelOnExpiry();
-                            if ($autoCancel) {
-                                $btcpayInvoices = $this->getInvoicesByOrderIds($magentoStoreId, [$order->getIncrementId()]);
-                                $isEverythingExpired = true;
-                                foreach ($btcpayInvoices->all() as $invoice) {
-                                    if (!$invoice->isExpired()) {
-                                        $isEverythingExpired = false;
-                                        break;
-                                    }
-                                }
-
-                                if ($isEverythingExpired) {
-                                    //Cancel Order
-                                    $order->cancel();
-                                    $order->addCommentToStatusHistory(('Payment is expired. Order is canceled'));
-                                }
+                            if ($invoice->isPartiallyPaid()) {
+                                //Customer underpaid and the payment has been expired.
+                                $order->addCommentToStatusHistory(('Payment is expired.'));
                             } else {
-                                $order->addCommentToStatusHistory('Payment is expired.');
+
+                                // Auto-cancel on Expiry
+                                $autoCancel = $this->autoCancelOnExpiry();
+                                if ($autoCancel) {
+                                    $btcpayInvoices = $this->getInvoicesByOrderIds($magentoStoreId, [$order->getIncrementId()]);
+                                    $isEverythingExpired = true;
+                                    foreach ($btcpayInvoices->all() as $invoice) {
+                                        if (!$invoice->isExpired()) {
+                                            $isEverythingExpired = false;
+                                            break;
+                                        }
+                                    }
+
+                                    if ($isEverythingExpired) {
+                                        //Cancel Order
+                                        $order->cancel();
+                                        $order->addCommentToStatusHistory(('Payment is expired. Order is canceled'));
+                                    }
+                                } else {
+                                    $order->addCommentToStatusHistory('Payment is expired.');
+                                }
                             }
-                        }
 
-                        // TODO: Restore cart the cart even though the customer is not around. Can (s)he recover his/her cart without session?
-                        break;
-                    default:
-                        $order->addCommentToStatusHistory('Invoice status: ' . $invoiceStatus);
-                        $this->logger->error('Unknown invoice state "' . $invoiceStatus . '" for invoice "' . $invoiceId . '"');
-                        break;
+                            // TODO: Restore cart the cart even though the customer is not around. Can (s)he recover his/her cart without session?
+                            break;
+                        default:
+                            $order->addCommentToStatusHistory('Invoice status: ' . $this->escaper->escapeHtml($invoiceStatus));
+                            $this->logger->error('Unknown invoice state "' . $invoiceStatus . '" for invoice "' . $invoiceId . '"');
+                            break;
+                    }
+                } elseif ($alreadyAtStatus && $invoiceStatus === BTCPayServerInvoice::STATUS_SETTLED) {
+                    // Recovery: an older version committed the status row before
+                    // creating the invoice, so a crashed delivery left the row
+                    // Settled with an un-invoiced order. Complete the settlement
+                    // instead of skipping it. $order was loaded fresh under the
+                    // lock above, and the same business conditions as the
+                    // regular settlement path apply (overpaid invoices are
+                    // never auto-invoiced).
+                    if (!$invoice->isOverpaid() && $order->canInvoice() && !$order->hasInvoices()) {
+                        $changed = true;
+                        $modified = true;
+                        $order->addCommentToStatusHistory(
+                            'Payment confirmed. (Invoice was recovered after an earlier processing failure.)',
+                            Order::STATE_PROCESSING,
+                            true
+                        );
+                        $this->createOrderInvoice($order);
+                    }
                 }
-                $order->save();
 
-//
-//                case 'invoice_refundComplete':
-//                    // Full refund
-//
-//                    $order->addStatusHistoryComment('Refund received through BTCPay Server.');
-//                    $order->setState(Order::STATE_CLOSED)->setStatus(Order::STATE_CLOSED);
-//
-//                    $order->save();
-//
-//                    break;
-
-                return $order;
-            } else {
-                // Nothing was changed
-                return null;
+                // Never save a stale object when nothing changed: it could
+                // overwrite state a concurrent delivery just committed.
+                if ($modified) {
+                    $order->save();
+                }
+                if ($deliveryId !== null) {
+                    // Mark the delivery claim completed inside the same
+                    // transaction: a crash after the commit can never produce
+                    // duplicate side effects, and a crash before the commit
+                    // leaves the claim "processing" (retryable/stealable).
+                    $this->deliveryTracker->markProcessed($deliveryId);
+                }
+                $this->db->commit();
+            } catch (\Throwable $e) {
+                $this->db->rollBack();
+                throw $e;
             }
-        } else {
-            // No invoice record found
-            return null;
+        } finally {
+            $this->lockManager->unlock($lockName);
         }
+
+        return $changed ? $order : null;
+    }
+
+    /**
+     * Order-lock name shared between webhook settlement processing and the
+     * Cart/Restore controller.
+     */
+    public function getOrderLockName(int $orderId): string
+    {
+        return self::ORDER_LOCK_PREFIX . $orderId;
+    }
+
+    /**
+     * Build the "Incoming payment" status-history comment from BTCPay payment
+     * method data. Every BTCPay-sourced value is escaped; the comment is
+     * rendered as HTML in the admin and on the storefront order view.
+     *
+     * @return bool True when a comment was added to the order.
+     */
+    private function addPaymentComment(Order $order, BTCPayServerInvoice $invoice, ?array $paymentInfo): bool
+    {
+        if ($paymentInfo === null || empty($paymentInfo['payments'])) {
+            return false;
+        }
+
+        $comment = 'Incoming payment:';
+        foreach ($paymentInfo['payments'] as $payment) {
+            $comment .= '<br> Received: ' . $payment['amount_paid_store_currency']
+                . ' - ' . $this->escaper->escapeHtml($payment['amount_received']) . ' ' . $this->escaper->escapeHtml($payment['currency'])
+                . '<br> Rate at time of payment: 1 ' . $this->escaper->escapeHtml($payment['currency'])
+                . ' = ' . $this->escaper->escapeHtml($payment['rate']) . ' ' . $this->escaper->escapeHtml($paymentInfo['store_currency']);
+        }
+        $comment .= '<br> Total invoice amount in ' . $paymentInfo['invoice_amount']
+            . '<br> Payment received: ' . $this->escaper->escapeHtml($paymentInfo['paid_at']);
+
+        $status = false;
+        if ($invoice->isPartiallyPaid()) {
+            // paid partially
+            $status = OrderStatuses::STATUS_CODE_UNDERPAID;
+        }
+        $order->addCommentToStatusHistory($comment, $status, true);
+
+        return true;
+    }
+
+    /**
+     * Create the Magento invoice for a settled order and save it together with
+     * the order. Runs inside the surrounding DB transaction.
+     */
+    private function createOrderInvoice(Order $order): void
+    {
+        $invoice = $order->prepareInvoice();
+        $invoice->setRequestedCaptureCase(Order\Invoice::CAPTURE_OFFLINE);
+        $invoice->register();
+
+        // A fresh Transaction per settlement: the DI singleton would accumulate
+        // objects across calls and re-save stale ones.
+        $this->transactionFactory->create()
+            ->addObject($invoice)
+            ->addObject($invoice->getOrder())
+            ->save();
     }
 
     public function updateIncompleteInvoices(): int
@@ -539,9 +734,57 @@ class BTCPayService
         foreach ($rows as $row) {
             $invoiceId = $row['invoice_id'];
             $btcPayStoreId = $row['btcpay_store_id'];
-            $this->updateInvoice($btcPayStoreId, $invoiceId);
+            try {
+                $this->updateInvoice($btcPayStoreId, $invoiceId);
+            } catch (\Throwable $e) {
+                // One broken row must not stop the cron run for the others.
+                $this->logger->error('BTCPay invoice update failed for invoice "' . $invoiceId . '": ' . $e->getMessage());
+                continue;
+            }
             $r++;
         }
+
+        // Recovery pass: rows already stored as Settled whose order has no
+        // Magento invoice yet — damage from pre-transaction versions or a
+        // delivery that died after the status update but before the order
+        // save. These rows are excluded from the query above, so without this
+        // pass they would never be revisited. updateInvoice()'s recovery
+        // branch completes the settlement; for orders that are legitimately
+        // un-invoiced (e.g. overpaid) it is a no-op.
+        //
+        // Canceled orders are excluded in SQL (their orders can never be
+        // invoiced again) and every successfully checked row is stamped with
+        // recovered_at, so no row is re-fetched from BTCPay on every cron run.
+        $recoverySelect = $this->db->select()
+            ->from(['i' => $tableName], ['invoice_id', 'btcpay_store_id'])
+            ->join(['o' => $this->db->getTableName('sales_order')], 'o.entity_id = i.order_id', [])
+            ->joinLeft(['s' => $this->db->getTableName('sales_invoice')], 's.order_id = i.order_id', [])
+            ->where('i.status = ?', BTCPayServerInvoice::STATUS_SETTLED)
+            ->where('i.recovered_at IS NULL')
+            ->where('o.state <> ?', Order::STATE_CANCELED)
+            ->where('s.entity_id IS NULL');
+
+        foreach ($this->db->fetchAll($recoverySelect) as $row) {
+            $invoiceId = (string)$row['invoice_id'];
+            $btcPayStoreId = (string)$row['btcpay_store_id'];
+            try {
+                $recovered = $this->updateInvoice($btcPayStoreId, $invoiceId);
+            } catch (\Throwable $e) {
+                $this->logger->error('BTCPay settlement recovery failed for invoice "' . $invoiceId . '": ' . $e->getMessage());
+                continue;
+            }
+            if ($recovered !== null) {
+                $r++;
+            }
+            // Stamp the row either way (recovered, or verified as legitimately
+            // un-invoiced) so the cron does not re-fetch it every five minutes.
+            // Rows whose processing threw stay unstamped and are retried next run.
+            $this->db->update($tableName, ['recovered_at' => gmdate('Y-m-d H:i:s')], [
+                'invoice_id = ?' => $invoiceId,
+                'btcpay_store_id = ?' => $btcPayStoreId,
+            ]);
+        }
+
         return $r;
     }
 
@@ -684,9 +927,12 @@ class BTCPayService
     private function getConfigWithoutCache($path, $scope, $scopeId): ?string
     {
         $dataCollection = $this->configCollectionFactory->create();
-        $dataCollection->addFieldToFilter('path', ['like' => $path . '%']);
-        $dataCollection->addFieldToFilter('scope', ['like' => $scope . '%']);
-        $dataCollection->addFieldToFilter('scope_id', ['like' => $scopeId . '%']);
+        // Exact matches only: a prefix/LIKE filter on scope_id would match
+        // store 1 as well as 10, 11, ... and the loop below lets the last row
+        // win, leaking another store's config value (secrets included).
+        $dataCollection->addFieldToFilter('path', ['eq' => $path]);
+        $dataCollection->addFieldToFilter('scope', ['eq' => $scope]);
+        $dataCollection->addFieldToFilter('scope_id', ['eq' => $scopeId]);
 
         $config = null;
         foreach ($dataCollection as $row) {
@@ -837,20 +1083,210 @@ class BTCPayService
         return null;
     }
 
+    /**
+     * All webhooks registered on the BTCPay store that point at this Magento
+     * store's webhook URL. More than one usually means an interrupted
+     * migration left a stale duplicate whose secret can no longer verify.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function getAllWebhooksForStoreUrl(int $magentoStoreId, $btcPayStoreId, string $apiKey): array
+    {
+        $client = new \BTCPayServer\Client\Webhook($this->getBtcPayServerBaseUrl(), $apiKey);
+
+        $url = $this->getWebhookUrl($magentoStoreId);
+
+        $result = [];
+        foreach ($client->getStoreWebhooks($btcPayStoreId)->all() as $webhook) {
+            $data = $webhook->getData();
+            if (($data['url'] ?? null) === $url) {
+                $result[] = $data;
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Replace every webhook registered for this store's URL with one fresh
+     * webhook signed by a new per-store secret. Used for the one-time
+     * migration away from the legacy global default-scope secret (BTCPay only
+     * reveals the secret at creation) and for cleaning up stale duplicates
+     * from an interrupted migration.
+     *
+     * The new webhook is created (and its secret + webhook id stored locally)
+     * first; only then are the old webhooks removed. A failure never leaves
+     * the store without a usable webhook: if the create fails the old webhook
+     * stays signed with the legacy secret, which the verification path still
+     * accepts until the migration succeeds.
+     *
+     * The caller MUST hold the per-BTCPay-store+URL migration lock (see
+     * Helper\Data::installWebhookIfNeeded) — the decision to migrate and the
+     * migration itself have to happen atomically, and multiple Magento store
+     * views can share one BTCPay store, so the lock key must not be the
+     * Magento store ID.
+     */
+    public function migrateLegacyWebhookSecret(int $magentoStoreId, $btcPayStoreId, string $apiKey): bool
+    {
+        $created = $this->createWebhook($magentoStoreId, $apiKey);
+        if (!$created || empty($created['id'])) {
+            return false;
+        }
+
+        $removedAll = true;
+        foreach ($this->getAllWebhooksForStoreUrl($magentoStoreId, $btcPayStoreId, $apiKey) as $webhook) {
+            if (($webhook['id'] ?? null) === $created['id']) {
+                continue;
+            }
+            // deleteWebhook() swallows API exceptions and reports them through
+            // its return value, so the return value has to be checked.
+            if (!$this->deleteWebhook($magentoStoreId, (string)$btcPayStoreId, (string)($webhook['id'] ?? ''), $apiKey)) {
+                $removedAll = false;
+                $this->logger->error('Could not remove stale BTCPay webhook "' . ($webhook['id'] ?? '?') . '".');
+            }
+        }
+
+        return $removedAll;
+    }
+
     public function createWebhook(int $magentoStoreId, $apiKey): ?array
     {
         $client = new \BTCPayServer\Client\Webhook($this->getBtcPayServerBaseUrl(), $apiKey);
         $btcPayStoreId = $this->getBtcPayStore($magentoStoreId);
         if ($btcPayStoreId) {
             $url = $this->getWebhookUrl($magentoStoreId);
+            $secret = $this->createWebhookSecret();
+
+            // API first, local persistence second: if the API call fails,
+            // nothing has been stored locally and a retry starts clean. BTCPay
+            // only reveals the secret in this create response, so the locally
+            // stored value must be exactly what was registered here.
             try {
-                $data = $client->createWebhook($btcPayStoreId, $url, null, $this->getWebhookSecret($magentoStoreId));
-                return $data->getData();
+                $data = $client->createWebhook($btcPayStoreId, $url, null, $secret);
             } catch (\Exception $e) {
                 return null;
             }
+
+            $createdData = $data->getData();
+            try {
+                $this->saveStoreWebhookRegistration($magentoStoreId, $secret, (string)($createdData['id'] ?? ''));
+            } catch (\Throwable $e) {
+                // The webhook exists in BTCPay but its secret cannot be stored
+                // locally, so no delivery of it could ever be verified. Remove
+                // it again so a retry starts from a consistent state.
+                if (!empty($createdData['id'])) {
+                    try {
+                        $this->deleteWebhook($magentoStoreId, (string)$btcPayStoreId, (string)$createdData['id'], $apiKey);
+                    } catch (\Throwable $ignored) {
+                        // Best effort; a leftover webhook for our URL is removed
+                        // by the next migration run via deleteWebhook checks.
+                    }
+                }
+                $this->logger->error('Could not store the BTCPay webhook registration locally: ' . $e->getMessage());
+                return null;
+            }
+
+            return $createdData;
         }
         return null;
+    }
+
+    /**
+     * Persist the webhook registration for one Magento store: the secret
+     * (encrypted at rest) and the BTCPay webhook ID it belongs to. Store
+     * 0/admin falls back to the default scope.
+     *
+     * The webhook itself is a property of the BTCPay store ID + webhook URL
+     * combination, not of a single Magento store view: every Magento store
+     * sharing that combination uses the same webhook and the same secret. The
+     * registration is therefore written for ALL of them — storing it for one
+     * store only would make parallel store views see each other's webhook ID
+     * as drift and rotate webhooks forever.
+     *
+     * Secret and webhook ID are written atomically: a partial failure must not
+     * leave a new secret paired with a stale/missing webhook ID while the old
+     * webhook stays active in BTCPay.
+     */
+    private function saveStoreWebhookRegistration(int $magentoStoreId, string $secret, string $webhookId): void
+    {
+        $this->db->beginTransaction();
+        try {
+            foreach ($this->getStoreIdsSharingWebhookUrl($magentoStoreId) as $storeId) {
+                if ($storeId > 0) {
+                    $scope = 'stores';
+                    $scopeId = $storeId;
+                } else {
+                    $scope = 'default';
+                    $scopeId = 0;
+                }
+                $this->configWriter->save(
+                    self::CONFIG_WEBHOOK_SECRET,
+                    $this->encryptor->encrypt($secret),
+                    $scope,
+                    $scopeId
+                );
+                $this->configWriter->save(
+                    self::CONFIG_WEBHOOK_ID,
+                    $webhookId,
+                    $scope,
+                    $scopeId
+                );
+            }
+            $this->db->commit();
+        } catch (\Throwable $e) {
+            $this->db->rollBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * All Magento store IDs whose BTCPay store ID and webhook URL match the
+     * given store's — always includes the given store itself. Those stores
+     * share one webhook and one secret.
+     *
+     * @return int[]
+     */
+    public function getStoreIdsSharingWebhookUrl(int $magentoStoreId): array
+    {
+        $btcPayStoreId = $this->getBtcPayStore($magentoStoreId);
+        if (!$btcPayStoreId) {
+            return [$magentoStoreId];
+        }
+
+        $url = $this->getWebhookUrl($magentoStoreId);
+        $storeIds = [$magentoStoreId];
+
+        foreach ($this->storesConfig->getStoresConfigByPath('payment/btcpay/btcpay_store_id') as $candidateId => $candidateBtcPayStoreId) {
+            $candidateId = (int)$candidateId;
+            if ($candidateId === $magentoStoreId
+                || $candidateId === 0
+                || (string)$candidateBtcPayStoreId !== (string)$btcPayStoreId
+            ) {
+                continue;
+            }
+            if ($this->getWebhookUrl($candidateId) === $url) {
+                $storeIds[] = $candidateId;
+            }
+        }
+
+        return $storeIds;
+    }
+
+    /**
+     * The BTCPay webhook ID this Magento store's webhook was last registered
+     * under, or null when unknown (registrations from before the ID was
+     * tracked). Used to detect drift between the locally known registration
+     * and the webhooks actually present on the BTCPay store.
+     */
+    public function getStoredWebhookId(int $magentoStoreId): ?string
+    {
+        if ($magentoStoreId > 0) {
+            $stored = $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_ID, 'stores', $magentoStoreId);
+            if (is_string($stored) && $stored !== '') {
+                return $stored;
+            }
+        }
+
+        return $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_ID, 'default', 0);
     }
 
     public function getWebhookUrl(int $magentoStoreId): string
@@ -993,15 +1429,27 @@ class BTCPayService
 
     public function getWebhookSecret(int $magentoStoreId): ?string
     {
-        $stored = $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_SECRET, 'default', 0);
+        $stored = $this->getStoredWebhookSecretConfigValue($magentoStoreId);
         if (!is_string($stored) || $stored === '') {
             $secret = $this->createWebhookSecret();
 
             // Encrypt at rest. The value is written directly through the config
             // writer, so Magento's encrypted backend model is not invoked.
+            // New secrets are stored per Magento store so every store's webhook
+            // is registered with its own secret; legacy secrets at default
+            // scope keep working until then.
+            if ($magentoStoreId > 0) {
+                $scope = 'stores';
+                $scopeId = $magentoStoreId;
+            } else {
+                $scope = 'default';
+                $scopeId = 0;
+            }
             $this->configWriter->save(
                 self::CONFIG_WEBHOOK_SECRET,
-                $this->encryptor->encrypt($secret)
+                $this->encryptor->encrypt($secret),
+                $scope,
+                $scopeId
             );
 
             return $secret;
@@ -1024,9 +1472,84 @@ class BTCPayService
         );
     }
 
+    /**
+     * Read the stored webhook secret for one Magento store without creating a
+     * new one. Falls back to the legacy default-scope secret for installations
+     * that have not regenerated per-store secrets yet.
+     */
+    public function getStoredWebhookSecretForStore(int $magentoStoreId): ?string
+    {
+        return $this->decryptConfigValue(
+            $this->getStoredWebhookSecretConfigValue($magentoStoreId)
+        );
+    }
+
+    /**
+     * All webhook secrets that could have signed an event for one BTCPay store.
+     *
+     * Incoming webhook bodies are only trusted when their signature verifies
+     * against the secret of the Magento store that owns the BTCPay store given
+     * in the body, so a secret from one store cannot authorize events for
+     * another. Multiple Magento stores may point at the same BTCPay store, and
+     * BTCPay fires every webhook of that store, so all candidates are returned
+     * for verification.
+     *
+     * @return string[]
+     */
+    public function getWebhookSecretsForBtcPayStore(string $btcPayStoreId): array
+    {
+        if ($btcPayStoreId === '') {
+            return [];
+        }
+
+        $secrets = [];
+        foreach ($this->storesConfig->getStoresConfigByPath('payment/btcpay/btcpay_store_id') as $magentoStoreId => $configuredBtcPayStoreId) {
+            if ((string)$configuredBtcPayStoreId !== $btcPayStoreId) {
+                continue;
+            }
+
+            $secret = $this->getStoredWebhookSecretForStore((int)$magentoStoreId);
+            if (is_string($secret) && $secret !== '' && !in_array($secret, $secrets, true)) {
+                $secrets[] = $secret;
+            }
+        }
+
+        return $secrets;
+    }
+
+    private function getStoredWebhookSecretConfigValue(int $magentoStoreId): ?string
+    {
+        if ($magentoStoreId > 0) {
+            $stored = $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_SECRET, 'stores', $magentoStoreId);
+            if (is_string($stored) && $stored !== '') {
+                return $stored;
+            }
+        }
+
+        return $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_SECRET, 'default', 0);
+    }
+
     public function createWebhookSecret(): string
     {
         return bin2hex(random_bytes(32));
+    }
+
+    /**
+     * True when this Magento store has its own webhook secret (per-store
+     * scope). Installs still using the legacy default-scope secret return
+     * false; their webhooks should be re-registered to complete the
+     * per-store-secret migration.
+     */
+    public function hasStoreWebhookSecret(int $magentoStoreId): bool
+    {
+        if ($magentoStoreId > 0) {
+            $stored = $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_SECRET, 'stores', $magentoStoreId);
+            if (is_string($stored) && $stored !== '') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function deleteWebhook(int $magentoStoreId, string $btcStoreId, string $webhookId, string $apiKey)
@@ -1089,12 +1612,20 @@ class BTCPayService
 
         bcscale(16);
 
-        $btcAddress = null;
-        $btcRates = [];
-        $usedPaymentCurrencies = [];
+        $storeCurrency = $invoice->getData()['currency'];
+        $invoiceAmount = $invoice->getData()['amount'];
 
+        // An invoice can be paid with several payment methods/currencies
+        // (e.g. on-chain and Lightning both paid). Record one entry per
+        // currency instead of failing the whole webhook. BTCPay mirrors the
+        // invoice's paid amount onto every payment method of the invoice
+        // (only the method that actually received the payment carries
+        // "payments" entries), so methods without payment entries are only
+        // used as a fallback and deduplicated.
+        $paidMethods = [];
+        $mirrorMethods = [];
+        $seenMirrors = [];
         foreach ($paymentMethods as $paymentMethod) {
-
             $pmData = $paymentMethod->getData();
 
             //TODO: getTotalPaid is the total, fees included. Maybe it is possible later to get the exact amount the shopkeeper will receive
@@ -1105,42 +1636,42 @@ class BTCPayService
             //$due = $paymentMethod->getDue();
             //$amountOfTransactions = count($paymentMethod->getPayments());
 
-            $currency = explode('-', $paymentMethod->getPaymentMethod())[0];
+            if (!isset($totalPaid) || bccomp((string)$totalPaid, '0') !== 1) {
+                continue;
+            }
 
+            $currency = explode('-', (string)$paymentMethod->getPaymentMethod())[0];
+            $rate = (string)($pmData['rate'] ?? '0');
+            $amountPaid = bcmul($rate, (string)$totalPaid);
 
-            if (!in_array($currency, $usedPaymentCurrencies, true)) {
-                // There can only be paid in 1 currency for now
-                $usedPaymentCurrencies[] = $currency;
-                if (count($usedPaymentCurrencies) > 1) {
-                    throw new \Exception('Only 1 currency supported. Used currencies:' . implode(',', $usedPaymentCurrencies));
+            $entry = [
+                'currency' => $currency,
+                'amount_received' => (string)$totalPaid,
+                'rate' => $rate,
+                'amount_paid_store_currency' => $this->getFormattedPrice((int)$magentoStoreId, (float)$amountPaid),
+            ];
+
+            $actualPayments = is_array($pmData['payments'] ?? null) ? count($pmData['payments']) : 0;
+            if ($actualPayments > 0) {
+                $paidMethods[] = $entry;
+            } else {
+                $mirrorKey = $entry['currency'] . '|' . $entry['amount_received'] . '|' . $entry['rate'];
+                if (!isset($seenMirrors[$mirrorKey])) {
+                    $seenMirrors[$mirrorKey] = true;
+                    $mirrorMethods[] = $entry;
                 }
             }
-            $btcRates[$invoice->getData()['currency']] = $pmData['rate'];
         }
 
-        if (bccomp($totalPaid, '0') === 1) {
-            $r['amount_received'] = $totalPaid;
-            //$r['amount_due'] = $due;
-            $r['currency'] = $currency;
-            $r['rate'] = $pmData['rate'];
-
-            $storeCurrency = $invoice->getData()['currency'];
-            $r['store_currency'] = $storeCurrency;
-
-            $invoiceAmount = $invoice->getData()['amount'];
-            $invoiceAmountConverted = $this->getFormattedPrice((int)$magentoStoreId, (float)$invoiceAmount);
-            $r['invoice_amount'] = $invoiceAmountConverted;
-
-            $amountPaid = bcmul($btcRates[$storeCurrency], $totalPaid);
-            $amountPaidConverted = $this->getFormattedPrice((int)$magentoStoreId, (float)$amountPaid);
-            $r['amount_paid_store_currency'] = $amountPaidConverted;
-
-            //TODO: get due in store currency
-            $percentPaid = bcdiv($amountPaid, $invoiceAmount);
-            $r['percent_paid'] = $percentPaid;
-
-            $r['paid_at'] = date('Y-m-d H:i:s', $invoice->getData()['createdTime']);
+        $payments = $paidMethods !== [] ? $paidMethods : $mirrorMethods;
+        if ($payments === []) {
+            return $r;
         }
+
+        $r['store_currency'] = $storeCurrency;
+        $r['invoice_amount'] = $this->getFormattedPrice((int)$magentoStoreId, (float)$invoiceAmount);
+        $r['paid_at'] = date('Y-m-d H:i:s', $invoice->getData()['createdTime']);
+        $r['payments'] = $payments;
 
         return $r;
     }

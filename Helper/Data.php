@@ -56,7 +56,12 @@ class Data
      */
     private $escaper;
 
-    public function __construct(\Storefront\BTCPay\Model\BTCPay\BTCPayService $BTCPayService, ScopeConfigInterface $scopeConfig, \Magento\Framework\App\CacheInterface $cache, LoggerInterface $logger, StoreRepositoryInterface $storeRepository, StoreManagerInterface $storeManager, Escaper $escaper)
+    /**
+     * @var \Magento\Framework\Lock\LockManagerInterface
+     */
+    private $lockManager;
+
+    public function __construct(\Storefront\BTCPay\Model\BTCPay\BTCPayService $BTCPayService, ScopeConfigInterface $scopeConfig, \Magento\Framework\App\CacheInterface $cache, LoggerInterface $logger, StoreRepositoryInterface $storeRepository, StoreManagerInterface $storeManager, Escaper $escaper, \Magento\Framework\Lock\LockManagerInterface $lockManager)
     {
         $this->btcPayService = $BTCPayService;
         $this->logger = $logger;
@@ -65,6 +70,7 @@ class Data
         $this->storeRepository = $storeRepository;
         $this->storeManager = $storeManager;
         $this->escaper = $escaper;
+        $this->lockManager = $lockManager;
     }
 
     public function getWebhookSecret(): ?string
@@ -86,8 +92,6 @@ class Data
         }
 
         if ($errors === false) {
-            $secret = $this->btcPayService->getWebhookSecret($magentoStoreId);
-
             $errors = [];
 
             $myPermissions = $this->btcPayService->getApiKeyPermissions('default', 0);
@@ -189,6 +193,20 @@ class Data
         return $errors;
     }
 
+    /**
+     * Ensure exactly one healthy BTCPay webhook exists for this Magento
+     * store's webhook URL, and report whether the installation is complete.
+     *
+     * All webhook state transitions (initial creation, legacy-secret migration,
+     * stale-duplicate cleanup) happen inside a lock keyed by the BTCPay store
+     * ID and webhook URL — NOT the Magento store ID, because multiple Magento
+     * store views can share one BTCPay store and would otherwise delete each
+     * other's freshly created webhooks. The state is re-listed inside the
+     * lock, so parallel installation checks serialize instead of racing.
+     *
+     * With $autoCreateIfNeeded === false the installation is only checked:
+     * missing or unhealthy webhooks are reported (false), never modified.
+     */
     public function installWebhookIfNeeded(int $magentoStoreId, bool $autoCreateIfNeeded): bool
     {
 
@@ -198,53 +216,73 @@ class Data
                 $btcPayStoreId = $this->btcPayService->getBtcPayStore($magentoStoreId);
                 if ($btcPayStoreId) {
 
-                    $webhookData = $this->btcPayService->getWebhooksForStore($magentoStoreId, $btcPayStoreId, $apiKey);
+                    $url = $this->btcPayService->getWebhookUrl($magentoStoreId);
+                    $lockName = 'btcpay_webhook_migration_' . md5((string)$btcPayStoreId . '|' . $url);
+                    if (!$this->lockManager->lock($lockName, 30)) {
+                        // A concurrent check/migration is running; the next
+                        // install check retries.
+                        return false;
+                    }
 
+                    try {
+                        // Re-list inside the lock: the state may have changed
+                        // between the caller's decision and lock acquisition.
+                        $webhooks = $this->btcPayService->getAllWebhooksForStoreUrl($magentoStoreId, $btcPayStoreId, $apiKey);
 
-                    if (!$webhookData) {
-                        if ($autoCreateIfNeeded) {
+                        if (count($webhooks) === 0) {
+                            if (!$autoCreateIfNeeded) {
+                                return false;
+                            }
                             try {
                                 $webhook = $this->btcPayService->createWebhook($magentoStoreId, $apiKey);
-                                if (!$webhook) {
-                                    return false;
-                                }
-                                return true;
+                                return (bool)$webhook;
                             } catch (CannotCreateWebhook $e) {
                                 $this->logger->error($e);
                                 return false;
                             }
-                        } else {
+                        }
+
+                        // Healthy means exactly one webhook for this store's URL,
+                        // enabled with automatic redelivery for all events, signed
+                        // with this store's own per-store secret, and matching the
+                        // webhook ID stored locally with that secret. A missing
+                        // stored webhook ID is NOT tolerated: a locally created
+                        // secret (e.g. from a config restore) may not match the
+                        // secret the remote webhook was registered with, and only
+                        // a matching stored ID proves the pairing. Migration
+                        // re-registers and stores both, atomically.
+                        $storedWebhookId = $this->btcPayService->getStoredWebhookId($magentoStoreId);
+                        $healthy = count($webhooks) === 1
+                            && ($webhooks[0]['enabled'] ?? false) === true
+                            && ($webhooks[0]['automaticRedelivery'] ?? false) === true
+                            && (($webhooks[0]['authorizedEvents']['everything'] ?? false) === true)
+                            && $this->btcPayService->hasStoreWebhookSecret($magentoStoreId)
+                            && (string)$storedWebhookId === (string)($webhooks[0]['id'] ?? '');
+
+                        if ($healthy) {
+                            return true;
+                        }
+
+                        if (!$autoCreateIfNeeded) {
+                            // Check-only callers report an unhealthy installation;
+                            // they must not modify existing webhooks.
                             return false;
                         }
-                    } else {
 
-                        // Example: {
-                        //  "id": "8kR8zG81EERX59FGav5WWo",
-                        //  "enabled": true,
-                        //  "automaticRedelivery": true,
-                        //  "url": "http:\/\/mybtcpay.com\/admin\/V1\/btcpay\/webhook\/key\/8c7982460d83d57fb3e351ade2335aa88c42f5654eeee282a4e70e5751422dab\/",
-                        //  "authorizedEvents": {
-                        //    "everything": true,
-                        //    "specificEvents": []
-                        //  }
-                        //}
-
-                        if ($webhookData['enabled'] === true) {
-                            if ($webhookData['automaticRedelivery'] === true) {
-                                if ($webhookData['authorizedEvents']['everything'] === true) {
-                                    $url = $this->btcPayService->getWebhookUrl($magentoStoreId);
-                                    if ($webhookData['url'] === $url) {
-                                        return true;
-                                    }
-                                }
-                            }
-                        }
-
-                        return false;
+                        // Either the webhook is still registered with the legacy
+                        // global default-scope secret (pre per-store-secret
+                        // installs), its settings are off, an interrupted
+                        // migration left duplicates, or the locally stored
+                        // registration no longer matches what BTCPay has.
+                        // migrateLegacyWebhookSecret() creates the new webhook
+                        // first (so a failure never leaves the store without a
+                        // working webhook), stores the fresh secret + webhook ID,
+                        // and removes all stale webhooks afterwards. Retryable.
+                        return $this->btcPayService->migrateLegacyWebhookSecret($magentoStoreId, $btcPayStoreId, $apiKey);
+                    } finally {
+                        $this->lockManager->unlock($lockName);
                     }
                 }
-
-
             }
             return false;
         } catch (ForbiddenException | \BTCPayServer\Exception\ForbiddenException $e) {

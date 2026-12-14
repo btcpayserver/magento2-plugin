@@ -6,23 +6,18 @@ namespace Storefront\BTCPay\Test\Unit\Api;
 use Magento\Framework\Webapi\Rest\Request;
 use PHPUnit\Framework\TestCase;
 use Storefront\BTCPay\Api\Webhook;
-use Storefront\BTCPay\Helper\Data;
 use Storefront\BTCPay\Model\BTCPay\BTCPayService;
 use Storefront\BTCPay\Model\Webhook\DeliveryTracker;
 
 class WebhookTest extends TestCase
 {
     private const SECRET = 'webhook-secret';
+    private const OTHER_SECRET = 'other-store-secret';
 
     /**
      * @var BTCPayService
      */
     private $btcPayService;
-
-    /**
-     * @var Data
-     */
-    private $helper;
 
     /**
      * @var DeliveryTracker
@@ -32,8 +27,13 @@ class WebhookTest extends TestCase
     protected function setUp(): void
     {
         $this->btcPayService = $this->createMock(BTCPayService::class);
-        $this->helper = $this->createMock(Data::class);
-        $this->helper->method('getWebhookSecret')->willReturn(self::SECRET);
+        // Only webhooks for the BTCPay store IDs configured in this Magento
+        // installation verify; the service returns the secrets of exactly the
+        // Magento stores that own the given BTCPay store.
+        $this->btcPayService->method('getWebhookSecretsForBtcPayStore')
+            ->willReturnCallback(function (string $btcpayStoreId): array {
+                return $btcpayStoreId === 'store-1' ? [self::SECRET] : [];
+            });
         $this->deliveryTracker = $this->createMock(DeliveryTracker::class);
     }
 
@@ -44,7 +44,7 @@ class WebhookTest extends TestCase
         $this->deliveryTracker->expects(self::once())
             ->method('claim')
             ->with('delivery-1', 'invoice-1', 'InvoiceSettled')
-            ->willReturn(false);
+            ->willReturn(DeliveryTracker::CLAIM_COMPLETED);
         $this->btcPayService->expects(self::never())->method('updateInvoice');
 
         self::assertTrue($this->createWebhook($request)->process());
@@ -57,22 +57,41 @@ class WebhookTest extends TestCase
         $this->deliveryTracker->expects(self::once())
             ->method('claim')
             ->with('delivery-1', 'invoice-1', 'InvoiceSettled')
-            ->willReturn(true);
+            ->willReturn(DeliveryTracker::CLAIM_ACQUIRED);
         $this->btcPayService->expects(self::once())
             ->method('updateInvoice')
-            ->with('store-1', 'invoice-1', false);
+            ->with('store-1', 'invoice-1', false, 'delivery-1');
 
         self::assertTrue($this->createWebhook($request)->process());
+    }
+
+    public function testInFlightDeliveryIsRejectedForRetry(): void
+    {
+        $request = $this->createRequest($this->payload('delivery-1'));
+
+        // Another worker is processing (or died mid-processing inside the
+        // TTL): the endpoint must answer with an error so BTCPay redelivers
+        // instead of acknowledging unprocessed work.
+        $this->deliveryTracker->expects(self::once())
+            ->method('claim')
+            ->willReturn(DeliveryTracker::CLAIM_PROCESSING);
+        $this->btcPayService->expects(self::never())->method('updateInvoice');
+        $this->deliveryTracker->expects(self::never())->method('release');
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('already being processed');
+
+        $this->createWebhook($request)->process();
     }
 
     public function testReceivedPaymentDeliveryLogsPayment(): void
     {
         $request = $this->createRequest($this->payload('delivery-1', 'InvoiceReceivedPayment'));
 
-        $this->deliveryTracker->method('claim')->willReturn(true);
+        $this->deliveryTracker->method('claim')->willReturn(DeliveryTracker::CLAIM_ACQUIRED);
         $this->btcPayService->expects(self::once())
             ->method('updateInvoice')
-            ->with('store-1', 'invoice-1', true);
+            ->with('store-1', 'invoice-1', true, 'delivery-1');
 
         self::assertTrue($this->createWebhook($request)->process());
     }
@@ -88,7 +107,7 @@ class WebhookTest extends TestCase
         $this->deliveryTracker->expects(self::once())
             ->method('claim')
             ->with('original-delivery', 'invoice-1', 'InvoiceSettled')
-            ->willReturn(false);
+            ->willReturn(DeliveryTracker::CLAIM_COMPLETED);
         $this->btcPayService->expects(self::never())->method('updateInvoice');
 
         self::assertTrue($this->createWebhook($request)->process());
@@ -100,7 +119,7 @@ class WebhookTest extends TestCase
 
         $this->deliveryTracker->expects(self::once())
             ->method('claim')
-            ->willReturn(true);
+            ->willReturn(DeliveryTracker::CLAIM_ACQUIRED);
         $this->deliveryTracker->expects(self::once())
             ->method('release')
             ->with('delivery-1');
@@ -123,7 +142,7 @@ class WebhookTest extends TestCase
         $this->deliveryTracker->expects(self::never())->method('claim');
         $this->btcPayService->expects(self::once())
             ->method('updateInvoice')
-            ->with('store-1', 'invoice-1', false);
+            ->with('store-1', 'invoice-1', false, null);
 
         self::assertTrue($this->createWebhook($request)->process());
     }
@@ -134,6 +153,57 @@ class WebhookTest extends TestCase
 
         $this->deliveryTracker->expects(self::never())->method('claim');
         $this->btcPayService->expects(self::never())->method('updateInvoice');
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Access Denied');
+
+        $this->createWebhook($request)->process();
+    }
+
+    public function testSignatureForAnotherStoreSecretIsRejected(): void
+    {
+        // A secret of another store must not authorize events for this store.
+        $body = (string)\json_encode($this->payload('delivery-1'));
+        $request = $this->createRequest(
+            $this->payload('delivery-1'),
+            'sha256=' . hash_hmac('sha256', $body, self::OTHER_SECRET)
+        );
+
+        $this->deliveryTracker->expects(self::never())->method('claim');
+        $this->btcPayService->expects(self::never())->method('updateInvoice');
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Access Denied');
+
+        $this->createWebhook($request)->process();
+    }
+
+    public function testUnknownBtcPayStoreIsRejected(): void
+    {
+        $payload = $this->payload('delivery-1');
+        $payload['storeId'] = 'unknown-store';
+        $request = $this->createRequest(
+            $payload,
+            'sha256=' . hash_hmac('sha256', (string)\json_encode($payload), self::SECRET)
+        );
+
+        $this->deliveryTracker->expects(self::never())->method('claim');
+        $this->btcPayService->expects(self::never())->method('updateInvoice');
+
+        $this->expectException(\RuntimeException::class);
+        $this->expectExceptionMessage('Access Denied');
+
+        $this->createWebhook($request)->process();
+    }
+
+    public function testMissingStoreIdIsRejected(): void
+    {
+        $payload = $this->payload('delivery-1');
+        unset($payload['storeId']);
+        $request = $this->createRequest(
+            $payload,
+            'sha256=' . hash_hmac('sha256', (string)\json_encode($payload), self::SECRET)
+        );
 
         $this->expectException(\RuntimeException::class);
         $this->expectExceptionMessage('Access Denied');
@@ -159,7 +229,7 @@ class WebhookTest extends TestCase
 
     private function createWebhook(Request $request): Webhook
     {
-        return new Webhook($this->btcPayService, $request, $this->helper, $this->deliveryTracker);
+        return new Webhook($this->btcPayService, $request, $this->deliveryTracker);
     }
 
     /**

@@ -12,16 +12,21 @@ use Magento\Framework\App\Config\ValueFactory;
 use Magento\Framework\App\RequestInterface;
 use Magento\Framework\App\ResourceConnection;
 use Magento\Framework\DB\Adapter\AdapterInterface;
-use Magento\Framework\DB\Transaction;
+use Magento\Framework\DB\TransactionFactory;
 use Magento\Framework\Encryption\EncryptorInterface;
+use Magento\Framework\Escaper;
+use Magento\Framework\Lock\LockManagerInterface;
 use Magento\Framework\Pricing\Helper\Data as PriceHelper;
 use Magento\Framework\Url;
+use Magento\Sales\Model\OrderFactory;
 use Magento\Sales\Model\OrderRepository;
+use Magento\Sales\Model\ResourceModel\Order as OrderResource;
 use Magento\Store\Model\StoreManagerInterface;
 use Magento\Store\Model\StoresConfig;
 use PHPUnit\Framework\TestCase;
 use Psr\Log\LoggerInterface;
 use Storefront\BTCPay\Model\BTCPay\BTCPayService;
+use Storefront\BTCPay\Model\Webhook\DeliveryTracker;
 
 class PairingTokenTest extends TestCase
 {
@@ -48,9 +53,30 @@ class PairingTokenTest extends TestCase
         $resource->method('getConnection')->willReturn($this->adapter);
 
         $collection = $this->createMock(Collection::class);
-        $collection->method('addFieldToFilter')->willReturnSelf();
-        $collection->method('getIterator')->willReturnCallback(function () {
-            if ($this->storedValue === null) {
+        // Strict eq-filter mock: getIterator only returns the row when ALL
+        // filters match exactly, and non-eq conditions are rejected so a
+        // prefix/LIKE filter cannot silently widen the lookup.
+        $filters = [];
+        $collection->method('addFieldToFilter')->willReturnCallback(
+            function ($field, $condition) use ($collection, &$filters) {
+                if (!is_array($condition)
+                    || count($condition) !== 1
+                    || !array_key_exists('eq', $condition)
+                ) {
+                    throw new \UnexpectedValueException(
+                        'Config lookups must filter with exact eq conditions, got: ' . json_encode($condition)
+                    );
+                }
+                $filters[$field] = $condition['eq'];
+                return $collection;
+            }
+        );
+        $collection->method('getIterator')->willReturnCallback(function () use (&$filters) {
+            if (($filters['path'] ?? null) !== BTCPayService::CONFIG_PAIRING_TOKEN
+                || ($filters['scope'] ?? '') !== 'default'
+                || (int)($filters['scope_id'] ?? -1) !== 0
+                || $this->storedValue === null
+            ) {
                 return new \ArrayIterator([]);
             }
 
@@ -88,7 +114,9 @@ class PairingTokenTest extends TestCase
             $resource,
             $this->createMock(ScopeConfigInterface::class),
             $this->createMock(OrderRepository::class),
-            $this->createMock(Transaction::class),
+            $this->createMock(OrderFactory::class),
+            $this->createMock(OrderResource::class),
+            $this->createMock(TransactionFactory::class),
             $this->createMock(LoggerInterface::class),
             $this->createMock(Url::class),
             $this->createMock(StoreManagerInterface::class),
@@ -99,7 +127,10 @@ class PairingTokenTest extends TestCase
             $this->createMock(StoresConfig::class),
             $this->createMock(ReinitableConfigInterface::class),
             $this->createMock(PriceHelper::class),
-            $this->createMock(EncryptorInterface::class)
+            $this->createMock(EncryptorInterface::class),
+            new Escaper(),
+            $this->createMock(LockManagerInterface::class),
+            $this->createMock(DeliveryTracker::class)
         );
     }
 
