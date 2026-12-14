@@ -52,9 +52,30 @@ class PairingTokenTest extends TestCase
         $resource->method('getConnection')->willReturn($this->adapter);
 
         $collection = $this->createMock(Collection::class);
-        $collection->method('addFieldToFilter')->willReturnSelf();
-        $collection->method('getIterator')->willReturnCallback(function () {
-            if ($this->storedValue === null) {
+        // Strict eq-filter mock: getIterator only returns the row when ALL
+        // filters match exactly, and non-eq conditions are rejected so a
+        // prefix/LIKE filter cannot silently widen the lookup.
+        $filters = [];
+        $collection->method('addFieldToFilter')->willReturnCallback(
+            function ($field, $condition) use ($collection, &$filters) {
+                if (!is_array($condition)
+                    || count($condition) !== 1
+                    || !array_key_exists('eq', $condition)
+                ) {
+                    throw new \UnexpectedValueException(
+                        'Config lookups must filter with exact eq conditions, got: ' . json_encode($condition)
+                    );
+                }
+                $filters[$field] = $condition['eq'];
+                return $collection;
+            }
+        );
+        $collection->method('getIterator')->willReturnCallback(function () use (&$filters) {
+            if (($filters['path'] ?? null) !== BTCPayService::CONFIG_PAIRING_TOKEN
+                || ($filters['scope'] ?? '') !== 'default'
+                || (int)($filters['scope_id'] ?? -1) !== 0
+                || $this->storedValue === null
+            ) {
                 return new \ArrayIterator([]);
             }
 

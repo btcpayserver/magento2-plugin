@@ -423,41 +423,54 @@ class BTCPayService
         }
 
         $orderId = (int)$row['order_id'];
-        /* @var $order Order */
-        $order = $this->orderRepository->get($orderId);
 
-        $magentoStoreId = (int)$order->getStoreId();
-
-        $invoice = $this->getInvoice($invoiceId, $btcPayStoreId, $magentoStoreId);
-
-        $this->getPaymentDataValidator()->assertInvoiceMatchesOrder(
-            $order,
-            $invoice,
-            $invoiceId,
-            $btcPayStoreId
-        );
-
-        $invoiceStatus = $invoice->getStatus();
-
-        // Outbound API calls happen before the transaction below so no row lock
-        // is held while waiting on BTCPay Server.
-        $paymentInfo = null;
-        if ($logPayment) {
-            $paymentInfo = $this->getPaymentInfo($magentoStoreId, $btcPayStoreId, $invoiceId, $invoice);
-        }
-
-        // Serialize per order: concurrent webhook deliveries and the Cart/Restore
-        // controller must not interleave with the mutations below.
+        // Serialize per order FIRST: concurrent webhook deliveries and the
+        // Cart/Restore controller must not interleave with anything below.
         $lockName = $this->getOrderLockName($orderId);
         if (!$this->lockManager->lock($lockName, self::ORDER_LOCK_TIMEOUT)) {
             $this->logger->error('Could not acquire order lock for BTCPay invoice processing.', ['order_id' => $orderId, 'invoice_id' => $invoiceId]);
             throw new \RuntimeException('Could not acquire order lock for BTCPay invoice processing.');
         }
 
-        $changed = false;
-        $modified = false;
-
         try {
+            // Load the order fresh from the DB: the order repository caches
+            // instances, so a state change committed between the row lookup
+            // above and the lock acquisition (e.g. Cart/Restore canceling the
+            // order) would otherwise be invisible here.
+            /* @var Order $order */
+            $order = $this->orderFactory->create();
+            $this->orderResource->load($order, $orderId);
+            if (!$order->getId()) {
+                return null;
+            }
+
+            $magentoStoreId = (int)$order->getStoreId();
+
+            // BTCPay API calls run under the lock (but outside the DB
+            // transaction, which stays short) so the status used below is
+            // current: an event that fetched "Processing" must never store it
+            // after a Settled event already committed, and vice versa a
+            // Settlement arriving while an older delivery waits on the lock is
+            // seen on re-fetch.
+            $invoice = $this->getInvoice($invoiceId, $btcPayStoreId, $magentoStoreId);
+
+            $this->getPaymentDataValidator()->assertInvoiceMatchesOrder(
+                $order,
+                $invoice,
+                $invoiceId,
+                $btcPayStoreId
+            );
+
+            $invoiceStatus = $invoice->getStatus();
+
+            $paymentInfo = null;
+            if ($logPayment) {
+                $paymentInfo = $this->getPaymentInfo($magentoStoreId, $btcPayStoreId, $invoiceId, $invoice);
+            }
+
+            $changed = false;
+            $modified = false;
+
             $this->db->beginTransaction();
 
             try {
@@ -589,16 +602,13 @@ class BTCPayService
                     // Recovery: an older version committed the status row before
                     // creating the invoice, so a crashed delivery left the row
                     // Settled with an un-invoiced order. Complete the settlement
-                    // instead of skipping it. The order is re-loaded from the
-                    // DB because the repository caches instances and the
-                    // request's first load may predate a concurrent commit.
-                    /** @var Order $freshOrder */
-                    $freshOrder = $this->orderFactory->create();
-                    $this->orderResource->load($freshOrder, $orderId);
-                    if ($freshOrder->getId() && $freshOrder->canInvoice() && !$freshOrder->hasInvoices()) {
+                    // instead of skipping it. $order was loaded fresh under the
+                    // lock above, and the same business conditions as the
+                    // regular settlement path apply (overpaid invoices are
+                    // never auto-invoiced).
+                    if (!$invoice->isOverpaid() && $order->canInvoice() && !$order->hasInvoices()) {
                         $changed = true;
                         $modified = true;
-                        $order = $freshOrder;
                         $order->addCommentToStatusHistory(
                             'Payment confirmed. (Invoice was recovered after an earlier processing failure.)',
                             Order::STATE_PROCESSING,
@@ -707,6 +717,34 @@ class BTCPayService
             }
             $r++;
         }
+
+        // Recovery pass: rows already stored as Settled whose order has no
+        // Magento invoice yet — damage from pre-transaction versions or a
+        // delivery that died after the status update but before the order
+        // save. These rows are excluded from the query above, so without this
+        // pass they would never be revisited. updateInvoice()'s recovery
+        // branch completes the settlement; for orders that are legitimately
+        // un-invoiced (e.g. overpaid, or canceled) it is a no-op.
+        $recoverySelect = $this->db->select()
+            ->from(['i' => $tableName], ['invoice_id', 'btcpay_store_id'])
+            ->joinLeft(['s' => $this->db->getTableName('sales_invoice')], 's.order_id = i.order_id', [])
+            ->where('i.status = ?', BTCPayServerInvoice::STATUS_SETTLED)
+            ->where('s.entity_id IS NULL');
+
+        foreach ($this->db->fetchAll($recoverySelect) as $row) {
+            $invoiceId = (string)$row['invoice_id'];
+            $btcPayStoreId = (string)$row['btcpay_store_id'];
+            try {
+                $recovered = $this->updateInvoice($btcPayStoreId, $invoiceId);
+            } catch (\Throwable $e) {
+                $this->logger->error('BTCPay settlement recovery failed for invoice "' . $invoiceId . '": ' . $e->getMessage());
+                continue;
+            }
+            if ($recovered !== null) {
+                $r++;
+            }
+        }
+
         return $r;
     }
 
@@ -849,9 +887,12 @@ class BTCPayService
     private function getConfigWithoutCache($path, $scope, $scopeId): ?string
     {
         $dataCollection = $this->configCollectionFactory->create();
-        $dataCollection->addFieldToFilter('path', ['like' => $path . '%']);
-        $dataCollection->addFieldToFilter('scope', ['like' => $scope . '%']);
-        $dataCollection->addFieldToFilter('scope_id', ['like' => $scopeId . '%']);
+        // Exact matches only: a prefix/LIKE filter on scope_id would match
+        // store 1 as well as 10, 11, ... and the loop below lets the last row
+        // win, leaking another store's config value (secrets included).
+        $dataCollection->addFieldToFilter('path', ['eq' => $path]);
+        $dataCollection->addFieldToFilter('scope', ['eq' => $scope]);
+        $dataCollection->addFieldToFilter('scope_id', ['eq' => $scopeId]);
 
         $config = null;
         foreach ($dataCollection as $row) {
@@ -1002,20 +1043,137 @@ class BTCPayService
         return null;
     }
 
+    /**
+     * All webhooks registered on the BTCPay store that point at this Magento
+     * store's webhook URL. More than one usually means an interrupted
+     * migration left a stale duplicate whose secret can no longer verify.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    public function getAllWebhooksForStoreUrl(int $magentoStoreId, $btcPayStoreId, string $apiKey): array
+    {
+        $client = new \BTCPayServer\Client\Webhook($this->getBtcPayServerBaseUrl(), $apiKey);
+
+        $url = $this->getWebhookUrl($magentoStoreId);
+
+        $result = [];
+        foreach ($client->getStoreWebhooks($btcPayStoreId)->all() as $webhook) {
+            $data = $webhook->getData();
+            if (($data['url'] ?? null) === $url) {
+                $result[] = $data;
+            }
+        }
+        return $result;
+    }
+
+    /**
+     * Replace every webhook registered for this store's URL with one fresh
+     * webhook signed by a new per-store secret. Used for the one-time
+     * migration away from the legacy global default-scope secret (BTCPay only
+     * reveals the secret at creation) and for cleaning up stale duplicates
+     * from an interrupted migration.
+     *
+     * The new webhook is created (and its secret stored locally) first; only
+     * then are the old webhooks removed. A failure never leaves the store
+     * without a usable webhook: if the create fails the old webhook stays
+     * signed with the legacy secret, which the verification path still
+     * accepts until the migration succeeds. Serialized per store so parallel
+     * installation checks cannot interleave.
+     */
+    public function migrateLegacyWebhookSecret(int $magentoStoreId, $btcPayStoreId, string $apiKey): bool
+    {
+        $lockName = 'btcpay_webhook_migration_' . $magentoStoreId;
+        if (!$this->lockManager->lock($lockName, 30)) {
+            // A concurrent migration is running; the next install check retries.
+            return false;
+        }
+
+        try {
+            $created = $this->createWebhook($magentoStoreId, $apiKey);
+            if (!$created || empty($created['id'])) {
+                return false;
+            }
+
+            $removedAll = true;
+            foreach ($this->getAllWebhooksForStoreUrl($magentoStoreId, $btcPayStoreId, $apiKey) as $webhook) {
+                if (($webhook['id'] ?? null) === $created['id']) {
+                    continue;
+                }
+                try {
+                    $this->deleteWebhook($magentoStoreId, (string)$btcPayStoreId, (string)($webhook['id'] ?? ''), $apiKey);
+                } catch (\Throwable $e) {
+                    $removedAll = false;
+                    $this->logger->error('Could not remove stale BTCPay webhook "' . ($webhook['id'] ?? '?') . '": ' . $e->getMessage());
+                }
+            }
+
+            return $removedAll;
+        } finally {
+            $this->lockManager->unlock($lockName);
+        }
+    }
+
     public function createWebhook(int $magentoStoreId, $apiKey): ?array
     {
         $client = new \BTCPayServer\Client\Webhook($this->getBtcPayServerBaseUrl(), $apiKey);
         $btcPayStoreId = $this->getBtcPayStore($magentoStoreId);
         if ($btcPayStoreId) {
             $url = $this->getWebhookUrl($magentoStoreId);
+            $secret = $this->createWebhookSecret();
+
+            // API first, local persistence second: if the API call fails,
+            // nothing has been stored locally and a retry starts clean. BTCPay
+            // only reveals the secret in this create response, so the locally
+            // stored value must be exactly what was registered here.
             try {
-                $data = $client->createWebhook($btcPayStoreId, $url, null, $this->getOrCreateStoreWebhookSecret($magentoStoreId));
-                return $data->getData();
+                $data = $client->createWebhook($btcPayStoreId, $url, null, $secret);
             } catch (\Exception $e) {
                 return null;
             }
+
+            $createdData = $data->getData();
+            try {
+                $this->saveStoreWebhookSecret($magentoStoreId, $secret);
+            } catch (\Throwable $e) {
+                // The webhook exists in BTCPay but its secret cannot be stored
+                // locally, so no delivery of it could ever be verified. Remove
+                // it again so a retry starts from a consistent state.
+                if (!empty($createdData['id'])) {
+                    try {
+                        $this->deleteWebhook($magentoStoreId, (string)$btcPayStoreId, (string)$createdData['id'], $apiKey);
+                    } catch (\Throwable $ignored) {
+                        // Best effort; a leftover webhook for our URL is removed
+                        // by the next migration run via deleteWebhook checks.
+                    }
+                }
+                $this->logger->error('Could not store the BTCPay webhook secret locally: ' . $e->getMessage());
+                return null;
+            }
+
+            return $createdData;
         }
         return null;
+    }
+
+    /**
+     * Persist the webhook secret for one Magento store (store scope, encrypted
+     * at rest). Store 0/admin falls back to the default scope.
+     */
+    private function saveStoreWebhookSecret(int $magentoStoreId, string $secret): void
+    {
+        if ($magentoStoreId > 0) {
+            $scope = 'stores';
+            $scopeId = $magentoStoreId;
+        } else {
+            $scope = 'default';
+            $scopeId = 0;
+        }
+        $this->configWriter->save(
+            self::CONFIG_WEBHOOK_SECRET,
+            $this->encryptor->encrypt($secret),
+            $scope,
+            $scopeId
+        );
     }
 
     public function getWebhookUrl(int $magentoStoreId): string
@@ -1279,43 +1437,6 @@ class BTCPayService
         }
 
         return false;
-    }
-
-    /**
-     * Secret to register a webhook with: the store's own per-store secret if
-     * one exists, otherwise a freshly generated one saved at store scope.
-     * Never falls back to the legacy default-scope secret for creation - that
-     * would keep the global shared secret alive on upgraded installs.
-     */
-    private function getOrCreateStoreWebhookSecret(int $magentoStoreId): string
-    {
-        if ($magentoStoreId > 0) {
-            $stored = $this->getConfigWithoutCache(self::CONFIG_WEBHOOK_SECRET, 'stores', $magentoStoreId);
-            if (is_string($stored) && $stored !== '') {
-                $decrypted = $this->decryptConfigValue($stored);
-                if (is_string($decrypted) && $decrypted !== '') {
-                    return $decrypted;
-                }
-            }
-        }
-
-        $secret = $this->createWebhookSecret();
-
-        if ($magentoStoreId > 0) {
-            $scope = 'stores';
-            $scopeId = $magentoStoreId;
-        } else {
-            $scope = 'default';
-            $scopeId = 0;
-        }
-        $this->configWriter->save(
-            self::CONFIG_WEBHOOK_SECRET,
-            $this->encryptor->encrypt($secret),
-            $scope,
-            $scopeId
-        );
-
-        return $secret;
     }
 
     public function deleteWebhook(int $magentoStoreId, string $btcStoreId, string $webhookId, string $apiKey)

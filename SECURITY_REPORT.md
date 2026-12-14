@@ -362,17 +362,19 @@ multi-coin stores are recorded and no longer retry forever.
 
 ## Verification status
 
-- Module PHPUnit suite: **64 tests, 206 assertions, 0 failures** on the
+- Module PHPUnit suite: **67 tests, 216 assertions, 0 failures** on the
   2026-12-13 fix branch (was 48 tests / 135 assertions). New coverage:
-  per-store secret resolution and precedence, store-bound webhook signature
-  verification (unknown store, wrong-store secret, missing store id all
-  rejected), restore lock failure / paid-order skip / invoice skip /
-  unlock-on-exception paths, and `hasStoreWebhookSecret()`. The remaining
-  PHPUnit "notices" are PHP 8.5 deprecation notices raised inside Magento
-  core and are pre-existing.
+  per-store secret resolution and precedence with strict eq-filter collection
+  mocks, store-bound webhook signature verification (unknown store,
+  wrong-store secret, missing store id all rejected), restore lock failure /
+  paid-order skip / invoice skip / unlock-on-exception paths, and the
+  delivery tracker's processing/completed lifecycle including orphan-claim
+  stealing. The remaining PHPUnit "notices" are PHP 8.5 deprecation notices
+  raised inside Magento core and are pre-existing.
 - `bin/magento setup:di:compile` passes with the new constructor signatures.
-- `setup:upgrade` applies the encryption data patches idempotently and creates
-  `btcpay_webhook_deliveries`; encrypted values decrypt to the expected format.
+- `setup:upgrade` applies the encryption data patches idempotently, creates
+  `btcpay_webhook_deliveries` and upgrades it to 2.0.4 (claim `status`
+  column); encrypted values decrypt to the expected format.
 - **Live verification 2026-12-14** on the migrated dev install, published at
   `https://magento2.dev.nogw.xyz` (frp tunnel, base URLs cut over from the
   retired ngrok domain): web smoke test proved the store-bound verification —

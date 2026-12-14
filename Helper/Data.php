@@ -198,10 +198,9 @@ class Data
                 $btcPayStoreId = $this->btcPayService->getBtcPayStore($magentoStoreId);
                 if ($btcPayStoreId) {
 
-                    $webhookData = $this->btcPayService->getWebhooksForStore($magentoStoreId, $btcPayStoreId, $apiKey);
+                    $webhooks = $this->btcPayService->getAllWebhooksForStoreUrl($magentoStoreId, $btcPayStoreId, $apiKey);
 
-
-                    if (!$webhookData) {
+                    if (count($webhooks) === 0) {
                         if ($autoCreateIfNeeded) {
                             try {
                                 $webhook = $this->btcPayService->createWebhook($magentoStoreId, $apiKey);
@@ -229,35 +228,28 @@ class Data
                         //  }
                         //}
 
-                        if ($webhookData['enabled'] === true) {
-                            if ($webhookData['automaticRedelivery'] === true) {
-                                if ($webhookData['authorizedEvents']['everything'] === true) {
-                                    $url = $this->btcPayService->getWebhookUrl($magentoStoreId);
-                                    if ($webhookData['url'] === $url) {
-                                        if ($this->btcPayService->hasStoreWebhookSecret($magentoStoreId)) {
-                                            return true;
-                                        }
+                        // Healthy means exactly one webhook for this store's URL,
+                        // enabled with automatic redelivery for all events, and
+                        // signed with this store's own per-store secret.
+                        $healthy = count($webhooks) === 1
+                            && ($webhooks[0]['enabled'] ?? false) === true
+                            && ($webhooks[0]['automaticRedelivery'] ?? false) === true
+                            && (($webhooks[0]['authorizedEvents']['everything'] ?? false) === true)
+                            && $this->btcPayService->hasStoreWebhookSecret($magentoStoreId);
 
-                                        // The webhook is still registered with the
-                                        // legacy global default-scope secret (pre
-                                        // per-store-secret installs). BTCPay only
-                                        // reveals the secret at creation, so the
-                                        // one-time migration is to re-register the
-                                        // webhook with a fresh per-store secret.
-                                        $this->btcPayService->deleteWebhook($magentoStoreId, $btcPayStoreId, $webhookData['id'], $apiKey);
-                                        try {
-                                            $webhook = $this->btcPayService->createWebhook($magentoStoreId, $apiKey);
-                                            return (bool)$webhook;
-                                        } catch (CannotCreateWebhook $e) {
-                                            $this->logger->error($e);
-                                            return false;
-                                        }
-                                    }
-                                }
-                            }
+                        if ($healthy) {
+                            return true;
                         }
 
-                        return false;
+                        // Either the webhook is still registered with the legacy
+                        // global default-scope secret (pre per-store-secret
+                        // installs), its settings are off, or an interrupted
+                        // migration left duplicates. migrateLegacyWebhookSecret()
+                        // creates the new webhook first (so a failure never
+                        // leaves the store without a working webhook), stores the
+                        // fresh per-store secret, and removes all stale webhooks
+                        // afterwards. Serialized per store; retryable.
+                        return $this->btcPayService->migrateLegacyWebhookSecret($magentoStoreId, $btcPayStoreId, $apiKey);
                     }
                 }
 

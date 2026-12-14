@@ -146,18 +146,35 @@ class Restore extends Action
             }
 
             try {
+                // Load the order fresh from the DB under the lock and check it
+                // BEFORE touching the cart: a settlement that committed while
+                // this request was starting must not get its items duplicated
+                // into the customer's cart, and a paid order is never canceled.
+                // (OrderRepository caches instances, so a plain get() would
+                // return the stale object read before the lock.)
+                /** @var Order $freshOrder */
+                $freshOrder = $this->orderFactory->create();
+                $this->orderResource->load($freshOrder, (int)$orderId);
+                if (!$freshOrder->getId()
+                    || !$freshOrder->canCancel()
+                    || $freshOrder->hasInvoices()
+                ) {
+                    $this->logger->error('BTCPay cart restore: order ' . $orderId . ' is no longer restorable, skipping.');
+                    return $resultRedirect->setPath('checkout/cart');
+                }
+
                 $invoice = $this->btcPayService->getVerifiedInvoiceForOrder(
-                    $order,
+                    $freshOrder,
                     (string)$invoiceId
                 );
                 if (!$invoice
                     || !$invoice->isExpired()
-                    || !$this->btcPayService->canRestoreExpiredOrder($order)
+                    || !$this->btcPayService->canRestoreExpiredOrder($freshOrder)
                 ) {
                     return $resultRedirect->setPath('checkout/cart');
                 }
 
-                $items = $order->getItemsCollection();
+                $items = $freshOrder->getItemsCollection();
                 foreach ($items as $item) {
                     try {
                         $options = $item->getProductOptions();
@@ -177,28 +194,16 @@ class Restore extends Action
                 $this->cart->save();
 
                 $this->registry->register('isSecureArea', 'true');
-
-                //Cancel the abandoned order and add comment. Load the order
-                //fresh from the DB first (OrderRepository caches instances, so
-                //a plain get() would return the stale object read before the
-                //lock): while the cart was built, a settlement webhook may have
-                //processed the order. Never cancel a paid order.
-                /** @var Order $freshOrder */
-                $freshOrder = $this->orderFactory->create();
-                $this->orderResource->load($freshOrder, (int)$orderId);
-                if (!$freshOrder->getId()) {
-                    $this->logger->error('BTCPay cart restore: order ' . $orderId . ' disappeared, skipping cancel.');
-                    return $resultRedirect->setPath('checkout/cart');
+                try {
+                    // The per-order lock is held and the order was checked
+                    // fresh above, so a settlement cannot have interleaved
+                    // between the check and this cancel.
+                    $freshOrder->cancel();
+                    $freshOrder->addCommentToStatusHistory(__('The customer has left the payment page and has returned to the shop. The invoice is expired.'));
+                    $freshOrder->save();
+                } finally {
+                    $this->registry->unregister('isSecureArea');
                 }
-                if (!$freshOrder->canCancel() || $freshOrder->hasInvoices()) {
-                    $this->logger->error('BTCPay cart restore: order ' . $orderId . ' is no longer cancelable, skipping cancel.');
-                    return $resultRedirect->setPath('checkout/cart');
-                }
-                $freshOrder->cancel();
-                $freshOrder->addCommentToStatusHistory(__('The customer has left the payment page and has returned to the shop. The invoice is expired.'));
-                $freshOrder->save();
-
-                $this->registry->unregister('isSecureArea');
             } finally {
                 $this->lockManager->unlock($lockName);
             }

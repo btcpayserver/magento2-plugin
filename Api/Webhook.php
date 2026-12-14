@@ -133,6 +133,13 @@ class Webhook implements WebhookInterface
 
                 try {
                     $this->btcPayService->updateInvoice($btcpayStoreId, $btcpayInvoiceId, $logPayment);
+                    if ($deliveryId !== null) {
+                        // Processing committed: remember the delivery as fully
+                        // processed. A crash before this point leaves the claim
+                        // "processing", which a retrying delivery can steal
+                        // after a TTL instead of skipping the event.
+                        $this->deliveryTracker->markProcessed($deliveryId);
+                    }
                 } catch (\Throwable $e) {
                     if ($deliveryId !== null) {
                         // Processing failed, so allow BTCPay to retry.

@@ -88,6 +88,10 @@ class UpgradeSchema implements UpgradeSchemaInterface
             $this->createWebhookDeliveriesTable($setup);
         }
 
+        if (version_compare($context->getVersion(), "2.0.4", "<")) {
+            $this->addWebhookDeliveryStatus($setup);
+        }
+
         $setup->endSetup();
     }
 
@@ -137,6 +141,31 @@ class UpgradeSchema implements UpgradeSchemaInterface
             ->setComment('Processed BTCPay webhook deliveries');
 
         $connection->createTable($table);
+    }
+
+    /**
+     * Distinguish an in-flight claim ("processing") from a processed delivery
+     * ("completed"), so a worker that died between claiming a delivery and
+     * committing its work can be recovered by the next delivery instead of the
+     * redelivery being skipped as "already processed".
+     */
+    private function addWebhookDeliveryStatus(SchemaSetupInterface $setup): void
+    {
+        $connection = $setup->getConnection();
+        $tableName = $setup->getTable('btcpay_webhook_deliveries');
+
+        if (!$connection->isTableExists($tableName) || $connection->tableColumnExists($tableName, 'status')) {
+            return;
+        }
+
+        $connection->addColumn($tableName, 'status', [
+            'type' => Table::TYPE_TEXT,
+            'length' => 16,
+            'nullable' => false,
+            'default' => 'completed',
+            'comment' => 'Claim status: processing or completed',
+            'after' => 'event_type',
+        ]);
     }
 
     protected function addNewStatusToState($state, $statusData): void

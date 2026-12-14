@@ -38,7 +38,7 @@ class DeliveryTrackerTest extends TestCase
         );
     }
 
-    public function testClaimInsertsDelivery(): void
+    public function testClaimInsertsProcessingDelivery(): void
     {
         $this->adapter->expects(self::once())->method('delete');
         $this->adapter->expects(self::once())
@@ -47,31 +47,76 @@ class DeliveryTrackerTest extends TestCase
                 return $data['delivery_id'] === 'delivery-1'
                     && $data['invoice_id'] === 'invoice-1'
                     && $data['event_type'] === 'InvoiceSettled'
+                    && $data['status'] === 'processing'
                     && preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $data['created_at']) === 1;
             }));
 
         self::assertTrue($this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
     }
 
-    public function testDuplicateDeliveryIsNotClaimed(): void
+    public function testCompletedDeliveryIsNotClaimedAgain(): void
     {
         $this->adapter->method('delete');
         $this->adapter->method('insert')->willThrowException(new \Exception('Duplicate entry'));
-        $this->mockFetchOne('1');
+        // Conflict with a completed claim; no stale processing claim to steal.
+        $this->adapter->method('update')->willReturn(0);
+        $this->mockFetchOne('completed');
 
         self::assertFalse($this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
+    }
+
+    public function testInFlightProcessingClaimIsNotStolen(): void
+    {
+        $this->adapter->method('delete');
+        $this->adapter->method('insert')->willThrowException(new \Exception('Duplicate entry'));
+        // Another request is processing right now: the atomic steal UPDATE
+        // matches no rows (created_at is fresh).
+        $this->adapter->expects(self::once())
+            ->method('update')
+            ->with(self::TABLE, self::callback(function (array $data): bool {
+                return preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', (string)$data['created_at']) === 1;
+            }), self::callback(function (array $where): bool {
+                return $where['delivery_id = ?'] === 'delivery-1'
+                    && $where['status = ?'] === 'processing'
+                    && isset($where['created_at < ?']);
+            }))
+            ->willReturn(0);
+        $this->mockFetchOne('processing');
+
+        self::assertFalse($this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
+    }
+
+    public function testOrphanedProcessingClaimIsStolenAfterTtl(): void
+    {
+        $this->adapter->method('delete');
+        $this->adapter->method('insert')->willThrowException(new \Exception('Duplicate entry'));
+        // The claim is older than the TTL: the atomic steal UPDATE wins for
+        // exactly one concurrent retry.
+        $this->adapter->expects(self::once())->method('update')->willReturn(1);
+
+        self::assertTrue($this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled'));
     }
 
     public function testClaimFailureIsRethrownWhenDeliveryIsNotStored(): void
     {
         $this->adapter->method('delete');
         $this->adapter->method('insert')->willThrowException(new \Exception('Table missing'));
+        $this->adapter->method('update')->willReturn(0);
         $this->mockFetchOne(false);
 
         $this->expectException(\Exception::class);
         $this->expectExceptionMessage('Table missing');
 
         $this->tracker->claim('delivery-1', 'invoice-1', 'InvoiceSettled');
+    }
+
+    public function testMarkProcessedCompletesClaim(): void
+    {
+        $this->adapter->expects(self::once())
+            ->method('update')
+            ->with(self::TABLE, ['status' => 'completed'], ['delivery_id = ?' => 'delivery-1']);
+
+        $this->tracker->markProcessed('delivery-1');
     }
 
     public function testReleaseDeletesDelivery(): void
@@ -85,7 +130,7 @@ class DeliveryTrackerTest extends TestCase
 
     public function testIsClaimedReturnsTrueWhenRowExists(): void
     {
-        $this->mockFetchOne('1');
+        $this->mockFetchOne('completed');
 
         self::assertTrue($this->tracker->isClaimed('delivery-1'));
     }

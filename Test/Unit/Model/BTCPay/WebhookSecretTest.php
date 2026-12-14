@@ -85,16 +85,32 @@ class WebhookSecretTest extends TestCase
         $this->savedValues = [];
 
         $collection = $this->createMock(Collection::class);
+        // Strict eq-filter mock: mirrors the real collection semantics
+        // (addFieldToFilter with 'eq' narrows; getIterator returns only rows
+        // matching ALL filters) and rejects any non-eq filter so a prefix/LIKE
+        // filter can never silently leak another store's config value again.
         $filters = [];
         $collection->method('addFieldToFilter')->willReturnCallback(
             function ($field, $condition) use ($collection, &$filters) {
-                $filters[$field] = is_array($condition) ? ($condition['like'] ?? null) : $condition;
+                if (!is_array($condition)
+                    || count($condition) !== 1
+                    || !array_key_exists('eq', $condition)
+                ) {
+                    throw new \UnexpectedValueException(
+                        'Config lookups must filter with exact eq conditions, got: ' . json_encode($condition)
+                    );
+                }
+                $filters[$field] = $condition['eq'];
                 return $collection;
             }
         );
         $collection->method('getIterator')->willReturnCallback(function () use (&$filters) {
-            $scope = isset($filters['scope']) ? rtrim((string)$filters['scope'], '%') : 'default';
-            $scopeId = isset($filters['scope_id']) ? (int)rtrim((string)$filters['scope_id'], '%') : 0;
+            if (($filters['path'] ?? null) !== BTCPayService::CONFIG_WEBHOOK_SECRET) {
+                return new \ArrayIterator([]);
+            }
+
+            $scope = $filters['scope'] ?? '';
+            $scopeId = (int)($filters['scope_id'] ?? -1);
 
             $value = null;
             if ($scope === 'default' && $scopeId === 0) {

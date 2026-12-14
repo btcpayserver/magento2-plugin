@@ -10,20 +10,34 @@ use Psr\Log\LoggerInterface;
 /**
  * Tracks BTCPay webhook deliveries that have already been processed.
  *
- * A delivery is claimed before it is processed, so concurrent or replayed
- * requests carrying the same delivery ID cannot change the invoice or order a
- * second time. If processing fails, the claim is released so a later retry can
- * process the delivery.
+ * A delivery is claimed ("processing") before it is processed and marked
+ * "completed" after its processing committed. Concurrent or replayed requests
+ * carrying the same delivery ID cannot change the invoice or order a second
+ * time. If processing throws, the claim is released so a later retry can
+ * process the delivery. If the worker dies between claim and completion, the
+ * claim stays "processing" and is stolen by a retrying delivery after a TTL —
+ * a hard crash therefore does not swallow the event.
  */
 class DeliveryTracker
 {
     private const TABLE = 'btcpay_webhook_deliveries';
+
+    private const STATUS_PROCESSING = 'processing';
+    private const STATUS_COMPLETED = 'completed';
 
     /**
      * Deliveries older than this are pruned. Replaying an event after this
      * window is still safe because invoice status changes are conditional.
      */
     private const RETENTION_DAYS = 30;
+
+    /**
+     * A claim stuck in "processing" for longer than this is considered
+     * orphaned (the worker died before completing or releasing it) and may be
+     * stolen by a retrying delivery. Must be comfortably longer than the
+     * longest legitimate processing run.
+     */
+    private const PROCESSING_TTL_SECONDS = 300;
 
     /**
      * @var AdapterInterface
@@ -42,12 +56,13 @@ class DeliveryTracker
     }
 
     /**
-     * Atomically claim a delivery ID.
+     * Atomically claim a delivery ID for processing.
      *
      * @return bool True when this request owns the delivery, false when it was
-     *              already claimed by an earlier request.
-     * @throws \Exception When the claim fails for a reason other than a
-     *                    duplicate delivery ID.
+     *              already claimed by an in-flight request or already
+     *              processed by an earlier one.
+     * @throws \Exception When the claim fails for a reason other than an
+     *                    existing claim for this delivery ID.
      */
     public function claim(string $deliveryId, ?string $invoiceId, ?string $eventType): bool
     {
@@ -59,17 +74,42 @@ class DeliveryTracker
                 'delivery_id' => $deliveryId,
                 'invoice_id' => $invoiceId,
                 'event_type' => $eventType,
+                'status' => self::STATUS_PROCESSING,
                 'created_at' => gmdate('Y-m-d H:i:s'),
             ]);
 
             return true;
         } catch (\Exception $e) {
+            // An orphaned processing claim (worker died between claim and
+            // completion) may be stolen atomically; the winner refreshes the
+            // timestamp so concurrent retries cannot all win.
+            if ($this->stealStaleProcessingClaim($deliveryId)) {
+                return true;
+            }
+
             if ($this->isClaimed($deliveryId)) {
+                // A completed claim means the delivery was fully processed. A
+                // fresh processing claim means another request is working on
+                // it right now. Neither may be processed a second time.
                 return false;
             }
 
             throw $e;
         }
+    }
+
+    /**
+     * Mark a claimed delivery as fully processed. Claim rows stay (dedup for
+     * BTCPay retries and replays) until the retention prune removes them.
+     */
+    public function markProcessed(string $deliveryId): void
+    {
+        $table = $this->db->getTableName(self::TABLE);
+        $this->db->update(
+            $table,
+            ['status' => self::STATUS_COMPLETED],
+            ['delivery_id = ?' => $deliveryId]
+        );
     }
 
     /**
@@ -85,11 +125,35 @@ class DeliveryTracker
     {
         $table = $this->db->getTableName(self::TABLE);
         $select = $this->db->select()
-            ->from($table, ['id'])
+            ->from($table, ['status'])
             ->where('delivery_id = ?', $deliveryId)
             ->limit(1);
 
-        return (bool)$this->db->fetchOne($select);
+        $status = $this->db->fetchOne($select);
+
+        return $status !== false && $status !== null;
+    }
+
+    /**
+     * Steal an orphaned "processing" claim, atomically.
+     *
+     * A claim is orphaned when its worker died between claiming and completing
+     * (hard crash, killed worker, server restart): no exception handler ran,
+     * so the claim was never released. After the TTL a retrying delivery takes
+     * the claim over by refreshing its timestamp; only one concurrent retry
+     * can win the atomic UPDATE.
+     */
+    public function stealStaleProcessingClaim(string $deliveryId): bool
+    {
+        $table = $this->db->getTableName(self::TABLE);
+
+        $stolen = $this->db->update($table, ['created_at' => gmdate('Y-m-d H:i:s')], [
+            'delivery_id = ?' => $deliveryId,
+            'status = ?' => self::STATUS_PROCESSING,
+            'created_at < ?' => gmdate('Y-m-d H:i:s', time() - self::PROCESSING_TTL_SECONDS),
+        ]);
+
+        return $stolen === 1;
     }
 
     private function prune(string $table): void

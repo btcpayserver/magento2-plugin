@@ -218,6 +218,14 @@ class RestoreTest extends TestCase
 
     public function testRestoreAddsItemsToCartAndCancelsExpiredOrder(): void
     {
+        $errors = [];
+        $logger = $this->createMock(LoggerInterface::class);
+        $logger->method('error')->willReturnCallback(function ($msg) use (&$errors) {
+            $errors[] = is_string($msg) ? $msg : $msg->getMessage();
+        });
+        $loggerProperty = new \ReflectionProperty(Restore::class, 'logger');
+        $loggerProperty->setValue($this->controller, $logger);
+
         $this->freshOrder->method('canCancel')->willReturn(true);
         $this->freshOrder->method('hasInvoices')->willReturn(false);
 
@@ -227,7 +235,7 @@ class RestoreTest extends TestCase
         $item->method('getProduct')->willReturn($this->createMock(\Magento\Catalog\Model\Product::class));
 
         $items = new \ArrayIterator([$item]);
-        $this->order->method('getItemsCollection')->willReturn($items);
+        $this->freshOrder->method('getItemsCollection')->willReturn($items);
 
         $this->cart->expects(self::once())->method('save');
         $this->freshOrder->expects(self::once())->method('cancel');
@@ -237,6 +245,8 @@ class RestoreTest extends TestCase
         $this->lockManager->expects(self::once())->method('unlock')->with('btcpay_order_' . self::ORDER_ID);
 
         self::assertSame($this->redirect, $this->controller->execute());
+
+        self::assertSame([], $errors, 'Controller logged: ' . json_encode($errors));
     }
 
     public function testOrderThatJustGotPaidIsNeverCanceled(): void
@@ -248,10 +258,12 @@ class RestoreTest extends TestCase
         $this->order->method('getItemsCollection')->willReturn(new \ArrayIterator([$item]));
 
         // The settlement webhook committed while this request was reading the
-        // order; the fresh DB load must see it and refuse to cancel.
+        // order; the fresh DB load must see it and refuse to cancel — and
+        // since the guard runs before any cart mutation, the cart is left
+        // untouched as well.
         $this->freshOrder->method('canCancel')->willReturn(false);
 
-        $this->cart->expects(self::once())->method('save');
+        $this->cart->expects(self::never())->method('save');
         $this->freshOrder->expects(self::never())->method('cancel');
         $this->freshOrder->expects(self::never())->method('save');
         $this->lockManager->expects(self::once())->method('unlock');
